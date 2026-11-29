@@ -280,3 +280,25 @@ def test_cancel_and_discard(server, tmp_path):
         time.sleep(0.1)
     assert a.status == "done"
     m2.shutdown()
+
+
+def test_finished_items_cleared_on_restart(server, tmp_path):
+    """종료(저장) 후 다시 열면 완료 항목은 목록에 없고, 받던 항목만 남아야 함."""
+    Handler.delay, Handler.fail_every = 0, 0
+    q = tmp_path / "q.json"
+    m = DownloadManager(S(), lambda t: FakeSource(server), q)
+    a = Task(name="a.bin", dest=str(tmp_path / "a.bin"), source={"id": "a"}, size=SIZE)
+    m.add([a])
+    deadline = time.time() + 30
+    while time.time() < deadline and a.status != "done":
+        time.sleep(0.1)
+    b = Task(name="b.bin", dest=str(tmp_path / "b.bin"), source={"id": "b"}, size=SIZE, status="paused")
+    m.tasks.append(b)
+    m.shutdown()
+    m.clear_finished()          # 앱 종료 시 처리와 동일
+    m.save_queue()
+    m2 = DownloadManager(S(), lambda t: FakeSource(server), q)
+    m2.load_queue()
+    assert [t.name for t in m2.snapshot()] == ["b.bin"]
+    assert os.path.exists(a.dest)   # 받은 파일은 그대로
+    m2.shutdown()

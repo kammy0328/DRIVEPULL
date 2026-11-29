@@ -1197,6 +1197,9 @@ class MainWindow(QMainWindow):
         self.svc.shutdown()   # 받던 연결을 모두 멈추고 파일을 닫은 뒤
         if discard:
             mgr.discard_unfinished()
+        # 다 받은 항목(완료·이미 있음·취소됨)은 목록에서 정리 (받은 파일은 디스크에 그대로)
+        mgr.clear_finished()
+        mgr.save_queue()
         e.accept()
 
     def sizeHint(self):

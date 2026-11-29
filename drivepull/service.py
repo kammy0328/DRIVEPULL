@@ -23,6 +23,8 @@ class Service:
         self.manager = DownloadManager(settings, self._source_for, QUEUE_PATH, self._quota_fallback)
         self.manager._cleanup_hook = self._cleanup
         self.manager.load_queue()
+        # 강제 종료 등으로 정리 못 하고 남은 완료 항목도 시작할 때 정리
+        self.manager.clear_finished()
 
     def api(self) -> DriveAPI:
         return DriveAPI(self.auth, self.settings.api_key)
