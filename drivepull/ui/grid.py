@@ -297,6 +297,8 @@ class ThumbGrid(QWidget):
         self._meta: dict[int, str] = {}
         self._preview: dict[int, object] = {}
         self.eff_w = self.card_w
+        self._back: list[QTreeWidgetItem] = []      # 뒤로/앞으로 (마우스 측면 버튼, Alt+←/→)
+        self._fwd: list[QTreeWidgetItem] = []
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
@@ -350,6 +352,8 @@ class ThumbGrid(QWidget):
         loader.loaded.connect(self._on_loaded)
         QShortcut(QKeySequence(Qt.Key_Space), self.view, self._toggle_selected)
         QShortcut(QKeySequence(Qt.Key_Backspace), self.view, self.go_up)
+        QShortcut(QKeySequence(Qt.ALT | Qt.Key_Left), self, self.go_back)
+        QShortcut(QKeySequence(Qt.ALT | Qt.Key_Right), self, self.go_forward)
         QShortcut(QKeySequence(Qt.Key_Return), self.view, self._enter_selected)
 
     # ---- 데이터
@@ -371,9 +375,14 @@ class ThumbGrid(QWidget):
         self.root = root
         self._meta.clear()
         self._preview.clear()
-        self.open_folder(root)
+        self._back.clear()
+        self._fwd.clear()
+        self.open_folder(root, record=False)
 
-    def open_folder(self, q: QTreeWidgetItem | None):
+    def open_folder(self, q: QTreeWidgetItem | None, record: bool = True):
+        if record and self.current is not None and q is not None and q is not self.current:
+            self._back.append(self.current)
+            self._fwd.clear()
         self.current = q
         self._rebuild()
         self._render_crumbs()
@@ -386,6 +395,28 @@ class ThumbGrid(QWidget):
     def go_up(self):
         if self.current is not None and self.current.parent() is not None:
             self.open_folder(self.current.parent())
+
+    def go_back(self) -> bool:
+        """이전에 보던 폴더로. 기록이 없으면 상위 폴더로."""
+        if self._back:
+            prev = self._back.pop()
+            if self.current is not None:
+                self._fwd.append(self.current)
+            self.open_folder(prev, record=False)
+            return True
+        if self.current is not None and self.current.parent() is not None:
+            self.go_up()
+            return True
+        return False
+
+    def go_forward(self) -> bool:
+        if self._fwd:
+            nxt = self._fwd.pop()
+            if self.current is not None:
+                self._back.append(self.current)
+            self.open_folder(nxt, record=False)
+            return True
+        return False
 
     def _entries(self) -> list[QTreeWidgetItem]:
         q = self.current

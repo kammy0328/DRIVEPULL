@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
                                QToolButton,
@@ -337,9 +337,12 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.tree)
         self.view_stack.addWidget(self.grid)
         v.addWidget(self.view_stack, 1)
-        view = 1 if self.s.extra.get("view") == "grid" else 0
-        self.view_group.button(view).setChecked(True)
-        self.view_stack.setCurrentIndex(view)
+        # 시작은 항상 목록 보기 (썸네일은 버튼으로 전환)
+        self.view_group.button(0).setChecked(True)
+        self.view_stack.setCurrentIndex(0)
+        # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().installEventFilter(self)
 
         bottom = QFrame()
         bottom.setObjectName("card")
@@ -624,12 +627,6 @@ class MainWindow(QMainWindow):
         self.grid.set_root(top)
         self._update_summary()
         self._apply_filter(self.filter.text())
-        # 영상·이미지가 대부분인 폴더는 처음 한 번 썸네일 보기로 보여준다
-        if "view" not in self.s.extra and files:
-            from .grid import IMAGE_EXT, is_video
-            media = sum(1 for f in files if is_video(f) or _ext(f.name).lower() in IMAGE_EXT)
-            if media / len(files) >= 0.6:
-                self._set_view(1)
 
     def _make_item(self, it: DriveItem, parent: QTreeWidgetItem | None) -> QTreeWidgetItem:
         q = FileItem(parent) if parent is not None else FileItem()
@@ -861,8 +858,18 @@ class MainWindow(QMainWindow):
         self.view_group.button(i).setChecked(True)
         if self.view_stack.currentIndex() != i:
             self.view_stack.setCurrentIndex(i)
-        self.s.extra["view"] = "grid" if i == 1 else "list"
-        self.s.save()
+
+    def eventFilter(self, obj, ev):
+        if (ev.type() == QEvent.MouseButtonPress
+                and ev.button() in (Qt.BackButton, Qt.ForwardButton)
+                and isinstance(obj, QWidget) and obj.window() is self
+                and self.view_stack.currentIndex() == 1 and self.grid.isVisible()):
+            if ev.button() == Qt.BackButton:
+                self.grid.go_back()
+            else:
+                self.grid.go_forward()
+            return True
+        return super().eventFilter(obj, ev)
 
     def _apply_filter(self, text: str):
         self.grid.set_filter(text)
