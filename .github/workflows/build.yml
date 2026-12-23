@@ -57,10 +57,58 @@ jobs:
           Get-Content tests\data\prores4444_moov_end.mov.selftest.txt
           if ($p.ExitCode -ne 0) { throw "player selftest failed: $($p.ExitCode)" }
 
+      # 설치 패키지: 폴더형 빌드라 실행할 때 압축을 풀지 않아서 더 빨리 켜짐
+      - name: Build installer
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name DRIVEPULL --distpath dist_dir --workpath build_dir `
+            --icon assets/icon.ico --add-data "assets;assets" --hidden-import drivepull._client_config run.py
+          $ver = python -c "import re;print(re.search(r'APP_VERSION = .([\d.]+)', open('drivepull/config.py', encoding='utf-8').read()).group(1))"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVer=$ver" installer\drivepull.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      # 실제로 설치 → 실행 → 제거해 봄
+      - name: Installer test
+        shell: pwsh
+        run: |
+          function Run($f, $a) { $p = Start-Process $f -ArgumentList $a -PassThru; if (-not $p.WaitForExit(180000)) { throw "timeout $f" }; $p.ExitCode }
+          $code = Run "dist\DRIVEPULL_Setup.exe" @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=desktopicon")
+          if ($code -ne 0) { throw "install failed $code" }
+          $dir = "$env:LOCALAPPDATA\Programs\Drivepull"
+          $exe = "$dir\DRIVEPULL.exe"
+          $lnk = @("$([Environment]::GetFolderPath('Programs'))\Drivepull.lnk", "$([Environment]::GetFolderPath('Desktop'))\Drivepull.lnk")
+          foreach ($f in @($exe) + $lnk) { if (-not (Test-Path $f)) { throw "missing $f" } }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          if ((Run $exe @("--selftest-player","tests\data\prores4444_moov_end.mov")) -ne 0) { throw "installed exe selftest failed" }
+          Remove-Item Env:QT_QPA_PLATFORM
+          # 창이 켜지고, 두 번째 실행은 바로 끝나는지
+          $a = Start-Process $exe -PassThru; Start-Sleep 12
+          if ($a.HasExited) { throw "app exited early $($a.ExitCode)" }
+          $b = Start-Process $exe -PassThru
+          if (-not $b.WaitForExit(20000)) { throw "second instance kept running" }
+          if ($a.HasExited) { throw "first instance died" }
+          Write-Host "INSTALLER_OK single instance ok"
+          $a.Kill(); $a.WaitForExit()
+          Run "$dir\unins000.exe" @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART") | Out-Null
+          Start-Sleep 5
+          if (Test-Path $exe) { throw "uninstall left exe" }
+          Write-Host "INSTALLER_OK uninstall ok, size $([int]((Get-Item dist\DRIVEPULL_Setup.exe).Length/1MB))MB"
+
+      # 실제 Windows 글꼴로 그린 화면 (디자인 확인용)
+      - name: UI screenshots
+        run: python tools/shots.py shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: shots
+
       - uses: actions/upload-artifact@v4
         with:
           name: DRIVEPULL-windows
-          path: dist/DRIVEPULL.exe
+          path: |
+            dist/DRIVEPULL.exe
+            dist/DRIVEPULL_Setup.exe
 
       # main 에 올라온 버전(config.py APP_VERSION)의 Release 가 없으면 자동 생성
       - name: Release
@@ -72,7 +120,8 @@ jobs:
           ver=$(python -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('drivepull/config.py', encoding='utf-8').read()).group(1))")
           if gh release view "v$ver" >/dev/null 2>&1; then
             echo "v$ver 이미 있음: exe 교체"
-            gh release upload "v$ver" dist/DRIVEPULL.exe --clobber
+            gh release upload "v$ver" dist/DRIVEPULL.exe dist/DRIVEPULL_Setup.exe --clobber
           else
-            gh release create "v$ver" dist/DRIVEPULL.exe --title "DRIVEPULL $ver" --generate-notes --latest
+            git log -1 --format=%b | grep -vE "^(Co-Authored-By|Claude-Session):" > notes.md
+            gh release create "v$ver" dist/DRIVEPULL.exe dist/DRIVEPULL_Setup.exe --title "DRIVEPULL $ver" --notes-file notes.md --latest
           fi

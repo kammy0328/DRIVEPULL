@@ -6,13 +6,14 @@ import sys
 import threading
 
 from PySide6.QtCore import QByteArray, QObject, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
 from .config import APP_NAME, Settings, app_dir
 from .service import Service
+from .single import SingleInstance
 from .ui.main_window import MainWindow
-from .ui.style import build_qss, load_fonts, write_icons
+from .ui.style import FONTS, build_qss, write_icons
 
 
 def resource(name: str) -> str:
@@ -68,11 +69,18 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
-    load_fonts(resource("fonts"))
+    font = QFont(FONTS)
+    font.setPixelSize(13)
+    app.setFont(font)
+    app.setQuitOnLastWindowClosed(False)   # 트레이로 숨긴 동안 안내 창을 닫아도 꺼지지 않게 (종료는 창이 직접)
     app.setStyleSheet(build_qss(write_icons(app_dir())))
     icon = resource("icon.ico")
     if os.path.exists(icon):
         app.setWindowIcon(QIcon(icon))
+
+    single = SingleInstance()
+    if not single.acquire():
+        return 0          # 이미 켜져 있음: 그 창을 앞으로 가져오고 끝
 
     settings = Settings.load()
     svc = Service(settings)
@@ -82,13 +90,18 @@ def main() -> int:
             win.restoreGeometry(QByteArray.fromHex(settings.window_geometry.encode()))
         except Exception:  # noqa: BLE001
             pass
+    single.activated.connect(win.bring_front)
     win.show()
 
     # 저장된 로그인 토큰은 백그라운드에서 확인 (오프라인이어도 창이 바로 뜨게)
     sig = _AuthLoaded()
     sig.done.connect(win._update_account)
-    threading.Thread(target=lambda: (svc.auth.load(), sig.done.emit()), daemon=True).start()
-    return app.exec()
+    threading.Thread(target=lambda: (svc.auth.load(), sig.done.emit(), svc.watcher.start(),
+                                      svc.sweep_copies()), daemon=True).start()
+    code = app.exec()
+    svc.finish()
+    single.release()
+    return code
 
 
 if __name__ == "__main__":

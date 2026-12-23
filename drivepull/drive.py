@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 import unicodedata
 import threading
@@ -19,6 +20,9 @@ USERCONTENT = "https://drive.usercontent.google.com/download"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 TIMEOUT = (15, 60)
+COPY_PREFIX = "DRIVEPULL_tmp_"
+COPY_DESC = "DRIVEPULL 임시 사본"
+NOT_FOUND_MSG = "파일을 찾을 수 없거나 접근 권한이 없습니다"
 FIELDS = ("id,name,mimeType,size,md5Checksum,resourceKey,shortcutDetails,thumbnailLink,modifiedTime,"
           "capabilities(canDownload),"
           "videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height)")
@@ -105,6 +109,7 @@ class DriveItem:
     duration_ms: int = 0
     modified: str = ""   # ISO 시각 (API 모드만)
     blocked: bool = False   # 소유자가 보기 전용으로 다운로드를 막아둔 파일
+    received: str = ""      # "" | "received"(받음) | "changed"(받은 뒤 바뀜)
     virtual: bool = False   # 링크 여러 개를 묶은 가상 폴더 (저장 경로에 이름을 넣지 않음)
 
     def walk_files(self):
@@ -116,6 +121,28 @@ class DriveItem:
 
     def total_size(self) -> int:
         return sum(f.size or 0 for f in self.walk_files())
+
+
+def walk_with_paths(root: DriveItem, rel: tuple = ()):
+    """(파일, 저장할 상대 폴더). 링크 묶음 가상 폴더 이름은 경로에 넣지 않는다."""
+    if not root.is_folder:
+        yield root, os.path.join(*rel) if rel else ""
+        return
+    here = rel if root.virtual else rel + (root.name,)
+    for c in root.children:
+        yield from walk_with_paths(c, here)
+
+
+def list_link(api: "DriveAPI", link: DriveLink, progress=None, cancel=None) -> DriveItem:
+    """로그인했으면 API, 아니면 공개 링크 방식으로 목록을 읽는다."""
+    if api.usable:
+        return list_api(api, link, progress, cancel)
+    if link.kind == "unknown":
+        try:
+            return list_public(DriveLink("folder", link.id, link.resource_key), progress, cancel)
+        except DownloadError:
+            return list_public(DriveLink("file", link.id, link.resource_key), progress, cancel)
+    return list_public(link, progress, cancel)
 
 
 def safe_name(name: str) -> str:
@@ -158,7 +185,7 @@ def _api_error(resp: requests.Response) -> Exception:
     if code == 401:
         return _Unauthorized()
     if code == 404:
-        return DownloadError("파일을 찾을 수 없거나 접근 권한이 없습니다")
+        return DownloadError(NOT_FOUND_MSG)
     if code == 403:
         if reason in ("insufficientFilePermissions", "forbidden", "appNotAuthorizedToFile"):
             return DownloadError("이 파일에 접근할 권한이 없습니다")
@@ -275,14 +302,26 @@ class DriveAPI:
         r = self.request("POST", f"/files/{fid}/copy",
                          {"supportsAllDrives": "true", "fields": "id,size,md5Checksum"},
                          rk={fid: rk} if rk else None,
-                         json_body={"name": name, "description": "DRIVEPULL 임시 사본 (자동 삭제)"})
+                         json_body={"name": name, "description": f"{COPY_DESC} (자동 삭제)"})
         return r.json()
 
-    def delete(self, fid: str) -> None:
+    def delete(self, fid: str) -> bool:
+        """지웠거나 이미 없으면 True."""
         try:
             self.request("DELETE", f"/files/{fid}", {"supportsAllDrives": "true"})
+            return True
+        except DownloadError as e:
+            return NOT_FOUND_MSG in str(e)
         except Exception:  # noqa: BLE001
-            pass
+            return False
+
+    def temp_copies(self) -> list[dict]:
+        """이 앱이 내 드라이브에 만든 임시 사본 (이름과 설명이 모두 맞는 것만)."""
+        r = self.request("GET", "/files", {
+            "q": f"name contains '{COPY_PREFIX}' and 'me' in owners and trashed = false",
+            "fields": "files(id,name,description,createdTime)", "pageSize": 200})
+        return [f for f in r.json().get("files", [])
+                if f.get("name", "").startswith(COPY_PREFIX) and f.get("description", "").startswith(COPY_DESC)]
 
 
 # ---------------------------------------------------------------- 목록 (API)

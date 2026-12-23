@@ -9,6 +9,7 @@ BORDER = "#303030"
 LINE = "#484848"        # 체크박스 테두리, 강조 경계
 TEXT = "#ececec"
 MUTED = "#969696"
+DIM = "#7c7c7c"          # 이미 받은 파일 이름
 FAINT = "#5e5e5e"
 ACCENT = "#f2f2f2"      # 주 버튼, 체크, 진행 막대
 ACCENT_HI = "#ffffff"
@@ -18,7 +19,10 @@ OK = "#5fbf8a"
 WARN = "#d9a441"
 ERR = "#e5675f"
 
-FONT_FAMILY = '"Pretendard", "Segoe UI", "Malgun Gothic", sans-serif'
+# 맑은 고딕: 작은 한글을 Windows 에서 가장 또렷하게 그림. Pretendard·SUIT 는 100~125% 배율에서
+# 가로획이 뭉개짐 (실제 Windows 렌더링 비교 결과). 굵기는 보통·굵게 두 가지뿐이라 400/700 만 쓴다.
+FONTS = ["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR"]
+FONT_FAMILY = ", ".join(f'"{f}"' for f in FONTS) + ", sans-serif"
 
 
 def build_qss(check_svg: str) -> str:
@@ -33,10 +37,11 @@ def build_qss(check_svg: str) -> str:
 QMainWindow, QDialog, QMessageBox, #root {{ background: {BG}; }}
 QToolTip {{ background: {PANEL2}; border: 1px solid {LINE}; padding: 6px 8px; }}
 
-#logo {{ font-size: 16px; font-weight: 600; }}
+#logo {{ font-size: 16px; font-weight: 700; }}
 #muted, QLabel[muted="true"] {{ color: {MUTED}; }}
-#sectionTitle {{ font-size: 16px; font-weight: 600; }}
-#emptyTitle {{ font-size: 18px; font-weight: 600; }}
+#sectionTitle {{ font-size: 16px; font-weight: 700; }}
+#badge {{ color: {ON_ACCENT}; background: {ACCENT}; border-radius: 8px; padding: 7px 12px; font-weight: 700; }}
+#emptyTitle {{ font-size: 18px; font-weight: 700; }}
 #footer {{ border-top: 1px solid {BORDER}; }}
 
 QLineEdit {{
@@ -53,13 +58,13 @@ QLineEdit:focus {{ border-color: #6a6a6a; }}
 
 QPushButton {{
     background: {PANEL2}; border: 1px solid transparent; border-radius: 8px;
-    padding: 7px 13px; font-weight: 500;
+    padding: 7px 13px; font-weight: 400;
 }}
 QPushButton:hover {{ background: {HOVER}; }}
 QPushButton:pressed {{ background: {PANEL}; }}
 QPushButton:focus {{ border-color: #6a6a6a; }}
 QPushButton:disabled {{ color: {FAINT}; }}
-QPushButton#primary {{ background: {ACCENT}; color: {ON_ACCENT}; font-weight: 600; padding: 8px 18px; }}
+QPushButton#primary {{ background: {ACCENT}; color: {ON_ACCENT}; font-weight: 700; padding: 8px 18px; }}
 QPushButton#primary:hover {{ background: {ACCENT_HI}; }}
 QPushButton#primary:pressed {{ background: #d4d4d4; }}
 QPushButton#primary:disabled {{ background: {PANEL2}; color: {FAINT}; }}
@@ -70,7 +75,7 @@ QPushButton#tab {{
     padding: 7px 2px 6px 2px; margin-right: 16px; color: {MUTED}; font-size: 14px;
 }}
 QPushButton#tab:hover {{ color: {TEXT}; }}
-QPushButton#tab:checked {{ color: {TEXT}; font-weight: 600; border-bottom-color: {ACCENT}; }}
+QPushButton#tab:checked {{ color: {TEXT}; font-weight: 700; border-bottom-color: {ACCENT}; }}
 QPushButton#seg {{ background: transparent; border: none; border-radius: 6px; padding: 5px 11px; color: {MUTED}; }}
 QPushButton#seg:hover {{ color: {TEXT}; }}
 QPushButton#seg:checked {{ background: #3a3a3a; color: {TEXT}; }}
@@ -89,7 +94,7 @@ QTreeView::branch:has-children:open {{ image: url("{down_svg}"); }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{
     background: {BG}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER};
-    padding: 8px 6px; font-size: 12px; font-weight: 500;
+    padding: 8px 6px; font-size: 12px; font-weight: 400;
 }}
 QHeaderView::section:hover {{ color: {TEXT}; }}
 QTreeView::indicator, QCheckBox::indicator {{ {box} }}
@@ -109,6 +114,8 @@ QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{ image: url("{down_svg}"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ background: {PANEL2}; border: 1px solid {LINE}; selection-background-color: #3a3a3a; outline: none; }}
 QSpinBox {{ background: {PANEL2}; border: 1px solid transparent; border-radius: 8px; padding: 7px 26px 7px 11px; }}
+QSpinBox QLineEdit, QSpinBox QLineEdit:hover, QSpinBox QLineEdit:focus {{
+    background: transparent; border: none; padding: 0 0 0 9px; }}
 QSpinBox:focus {{ border-color: #6a6a6a; }}
 QSpinBox::up-button, QSpinBox::down-button {{ subcontrol-origin: border; width: 24px; border: none; background: transparent; }}
 QSpinBox::up-button {{ subcontrol-position: top right; margin-top: 3px; }}
@@ -154,13 +161,3 @@ def write_icons(folder) -> str:
         (folder / name).write_text(svg, encoding="utf-8")
     return str(folder / "check.svg")
 
-
-def load_fonts(folder: str) -> None:
-    """exe 에 넣은 Pretendard 를 등록 (PC 에 설치돼 있지 않아도 같은 글꼴로 보이게)."""
-    import os
-
-    from PySide6.QtGui import QFontDatabase
-    if os.path.isdir(folder):
-        for f in sorted(os.listdir(folder)):
-            if f.lower().endswith((".ttf", ".otf")):
-                QFontDatabase.addApplicationFont(os.path.join(folder, f))

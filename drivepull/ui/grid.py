@@ -161,6 +161,17 @@ class CardDelegate(QStyledItemDelegate):
             p.setPen(QColor("white"))
             p.drawText(r, Qt.AlignCenter, txt)
             p.restore()
+        if not it.is_folder and it.received and not it.blocked:
+            # 이미 받은 파일 표시 (체크박스 오른쪽)
+            changed = it.received == "changed"
+            fm = QFontMetrics(p.font())
+            txt = "변경됨" if changed else "받음"
+            r = QRectF(th.left() + 36, th.top() + 9, fm.horizontalAdvance(txt) + 14, 18)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(style.WARN if changed else style.OK))
+            p.drawRoundedRect(r, 5, 5)
+            p.setPen(QColor(style.ON_ACCENT))
+            p.drawText(r, Qt.AlignCenter, txt)
         rb = res_badge(it.width, it.height)
         if rb:
             self._badge(p, rb, th.right() - 8, th.top() + 8, align_right=True, top=True)
