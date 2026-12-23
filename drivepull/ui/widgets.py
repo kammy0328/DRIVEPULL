@@ -68,7 +68,7 @@ class Spinner(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(2, 2, self.width() - 4, self.height() - 4)
-        pen = QPen(QColor(255, 255, 255, 30), 2.2)
+        pen = QPen(QColor(255, 255, 255, 36), 2)
         p.setPen(pen)
         p.drawEllipse(r)
         pen.setColor(self._color)
@@ -81,13 +81,13 @@ class ProgressDelegate(QStyledItemDelegate):
     """표 안의 둥근 진행 막대."""
 
     COLORS = {
-        "done": style.OK, "skipped": style.OK, "error": style.ERR, "paused": "#6b7280",
+        "done": style.OK, "skipped": style.OK, "error": style.ERR, "paused": "#707070",
         "verifying": style.WARN, "waiting": style.WARN,
     }
 
     def paint(self, p: QPainter, opt, idx):
         if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor("#222a3d"))
+            p.fillRect(opt.rect, QColor(style.SELECT))
         val = idx.data(PROGRESS_ROLE)
         status = idx.data(STATUS_ROLE) or ""
         if val is None:
@@ -95,15 +95,15 @@ class ProgressDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(opt.rect).adjusted(6, 0, -6, 0)
-        h = 6
+        h = 4
         bar = QRectF(r.left(), r.center().y() - h / 2, r.width() - 44, h)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#262a32"))
-        p.drawRoundedRect(bar, 3, 3)
+        p.setBrush(QColor("#333333"))
+        p.drawRoundedRect(bar, 2, 2)
         if val > 0:
             fill = QRectF(bar.left(), bar.top(), max(h, bar.width() * min(1.0, val)), h)
             p.setBrush(QColor(self.COLORS.get(status, style.ACCENT)))
-            p.drawRoundedRect(fill, 3, 3)
+            p.drawRoundedRect(fill, 2, 2)
         p.setPen(QColor(style.MUTED))
         p.drawText(QRectF(bar.right() + 6, opt.rect.top(), 40, opt.rect.height()),
                    Qt.AlignVCenter | Qt.AlignRight, f"{val * 100:.0f}%")
@@ -124,15 +124,19 @@ class FadeIn:
         self.anim.setEndValue(1.0)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
         self.anim.valueChanged.connect(lambda v: self.eff.setOpacity(v))
-        self.anim.finished.connect(lambda: self.eff.setOpacity(1.0))
+        # 효과는 전환할 때만 켠다 (QGraphicsOpacityEffect 기본값이 0.7 이라 켜두면 화면이 어둡게 보임)
+        self.eff.setEnabled(False)
+        self.anim.finished.connect(lambda: self.eff.setEnabled(False))
 
     def play(self):
         self.anim.stop()
+        self.eff.setOpacity(0.0)
+        self.eff.setEnabled(True)
         self.anim.start()
 
 
 # ---------------------------------------------------------------- 아이콘 (글꼴에 의존하지 않게 직접 그림)
-def make_icon(kind: str, color: str = "#c9ced8", size: int = 16):
+def make_icon(kind: str, color: str = "#c4c4c4", size: int = 16):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QIcon, QPainterPath, QPixmap
     pm = QPixmap(size * 2, size * 2)   # 고해상도 화면 대응

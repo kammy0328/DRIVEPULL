@@ -105,7 +105,7 @@ class CardDelegate(QStyledItemDelegate):
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         # 카드 배경
-        p.setPen(QPen(QColor(style.ACCENT if selected else ("#3a404b" if hover else style.BORDER)),
+        p.setPen(QPen(QColor(style.ACCENT if selected else (style.LINE if hover else style.BORDER)),
                       2 if selected else 1))
         p.setBrush(QColor(style.PANEL))
         p.drawRoundedRect(card, 10, 10)
@@ -116,7 +116,7 @@ class CardDelegate(QStyledItemDelegate):
         tpath = QPainterPath()
         tpath.addRect(th)
         p.setClipPath(cpath.intersected(tpath))
-        p.fillRect(th, QColor("#0a0b0d"))
+        p.fillRect(th, QColor(style.WELL))
         preview = self.grid.preview_of(it) if it.is_folder else it
         img = self.grid.loader.get(preview.id) if preview is not None else None
         ext = os.path.splitext(it.name)[1].lstrip(".").upper()[:5]
@@ -135,8 +135,9 @@ class CardDelegate(QStyledItemDelegate):
             f.setPixelSize(max(14, int(th.height() / 5)))
             f.setBold(True)
             p.setFont(f)
-            p.setPen(QColor("#3a404b"))
-            p.drawText(th, Qt.AlignCenter, ext or "FILE")
+            p.setPen(QColor(style.FAINT))
+            if not is_video(it):      # 영상은 같은 자리에 재생 버튼이 오므로 글자를 겹치지 않음
+                p.drawText(th, Qt.AlignCenter, ext or "FILE")
         if checkable and state == Qt.Unchecked and not it.is_folder:
             p.fillRect(th, QColor(0, 0, 0, 120))   # 선택 안 된 건 어둡게
         if not checkable and not it.is_folder:
@@ -232,9 +233,9 @@ class CardDelegate(QStyledItemDelegate):
             x = th.center().x() - w / 2
             y = th.center().y() - h / 2
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#3d4f7a"))
+        p.setBrush(QColor("#5a5a5a"))
         p.drawRoundedRect(QRectF(x, y, w * 0.45, h * 0.3), 4, 4)
-        p.setBrush(QColor(style.ACCENT))
+        p.setBrush(QColor("#8a8a8a"))
         p.drawRoundedRect(QRectF(x, y + h * 0.15, w, h * 0.85), 6, 6)
 
     @staticmethod
@@ -244,7 +245,7 @@ class CardDelegate(QStyledItemDelegate):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(style.ACCENT))
             p.drawRoundedRect(box, 5, 5)
-            pen = QPen(QColor("white"), 2.2)
+            pen = QPen(QColor(style.ON_ACCENT), 2.2)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(pen)
@@ -255,7 +256,7 @@ class CardDelegate(QStyledItemDelegate):
             p.drawPath(path)
         elif state == Qt.PartiallyChecked:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#2c3a5e"))
+            p.setBrush(QColor("#4a4a4a"))
             p.drawRoundedRect(box, 5, 5)
             p.setBrush(QColor("white"))
             p.drawRoundedRect(QRectF(box.left() + 5, box.center().y() - 1.2, box.width() - 10, 2.4), 1, 1)

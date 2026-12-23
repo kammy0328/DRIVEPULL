@@ -84,7 +84,7 @@ class PlayerDialog(QDialog):
         ol.addWidget(self.spin)
         ol.addWidget(self.buf_lbl)
         ol.addWidget(self.web_btn)
-        self.overlay.setStyleSheet("#ovl { background: rgba(20,22,27,235); border: 1px solid #2a2f38; border-radius: 10px; }")
+        self.overlay.setStyleSheet("#ovl { background: rgba(28,28,28,238); border: 1px solid #3a3a3a; border-radius: 10px; }")
         self.overlay.hide()
 
         bar = QWidget()
@@ -98,7 +98,7 @@ class PlayerDialog(QDialog):
         self.seek.setRange(0, 0)
         self.seek.sliderMoved.connect(lambda v: self.player.setPosition(v))
         self.seek.setStyleSheet(
-            f"QSlider::groove:horizontal {{ height: 4px; background: #2a2f38; border-radius: 2px; }}"
+            f"QSlider::groove:horizontal {{ height: 4px; background: #3a3a3a; border-radius: 2px; }}"
             f"QSlider::sub-page:horizontal {{ background: {style.ACCENT}; border-radius: 2px; }}"
             "QSlider::handle:horizontal { width: 12px; margin: -5px 0; border-radius: 6px; background: white; }")
         bl.addWidget(self.seek)
@@ -160,7 +160,7 @@ class PlayerDialog(QDialog):
     def _tool(self, icon, tip, fn):
         b = QToolButton()
         b.setAutoRaise(True)
-        b.setIcon(make_icon(icon, "#e8eaef", 18))
+        b.setIcon(make_icon(icon, style.TEXT, 18))
         b.setIconSize(QSize(18, 18))
         b.setFixedSize(34, 30)
         b.setToolTip(tip)
@@ -246,7 +246,7 @@ class PlayerDialog(QDialog):
 
     def toggle_mute(self):
         self.audio.setMuted(not self.audio.isMuted())
-        self.mute_btn.setIcon(make_icon("muted" if self.audio.isMuted() else "volume", "#e8eaef", 18))
+        self.mute_btn.setIcon(make_icon("muted" if self.audio.isMuted() else "volume", style.TEXT, 18))
 
     def toggle_full(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -268,7 +268,7 @@ class PlayerDialog(QDialog):
         self.time_lbl.setText(f"{fmt_dur(pos)} / {fmt_dur(self.player.duration())}")
 
     def _on_state(self, st):
-        self.play_btn.setIcon(make_icon("pause" if st == QMediaPlayer.PlayingState else "play", "#e8eaef", 18))
+        self.play_btn.setIcon(make_icon("pause" if st == QMediaPlayer.PlayingState else "play", style.TEXT, 18))
 
     def _on_status(self, st):
         if st in (QMediaPlayer.LoadingMedia, QMediaPlayer.StalledMedia):

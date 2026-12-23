@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 from .config import APP_NAME, Settings, app_dir
 from .service import Service
 from .ui.main_window import MainWindow
-from .ui.style import CHECK_SVG, build_qss
+from .ui.style import build_qss, load_fonts, write_icons
 
 
 def resource(name: str) -> str:
@@ -68,9 +68,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
-    check = app_dir() / "check.svg"
-    check.write_text(CHECK_SVG, encoding="utf-8")
-    app.setStyleSheet(build_qss(str(check)))
+    load_fonts(resource("fonts"))
+    app.setStyleSheet(build_qss(write_icons(app_dir())))
     icon = resource("icon.ico")
     if os.path.exists(icon):
         app.setWindowIcon(QIcon(icon))
