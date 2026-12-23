@@ -1,0 +1,19 @@
+name: font
+on: { push: { branches: [font-test] } }
+permissions: { contents: write }
+jobs:
+  f:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install PySide6
+      - shell: bash
+        run: |
+          mkdir out
+          for sc in 1 1.25 1.5; do for w in pttf_ ; do :; done
+            for w in ptttf ptotf stttf stotf sys; do QT_SCALE_FACTOR=$sc python ft/r.py s$sc $w; done; done
+          ls -la out; ls "/c/Program Files (x86)" | grep -i inno; ls "/c/Program Files (x86)/Inno Setup 6/Languages" | grep -i kor
+          git config user.name ci; git config user.email ci@example.com
+          git checkout -b font-out; git add -f out; git commit -qm out; git push -f origin font-out
