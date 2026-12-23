@@ -67,32 +67,12 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVer=$ver" installer\drivepull.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
-      # 실제로 설치 → 실행 → 제거해 봄
+      # 0.9.0(사용자 폴더 설치)에서 옮겨오기 → 실행 → 앱 안에서 업데이트 → 제거까지 실제로 해 봄
       - name: Installer test
         shell: pwsh
-        run: |
-          function Run($f, $a) { $p = Start-Process $f -ArgumentList $a -PassThru; if (-not $p.WaitForExit(180000)) { throw "timeout $f" }; $p.ExitCode }
-          $code = Run "dist\DRIVEPULL_Setup.exe" @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=desktopicon")
-          if ($code -ne 0) { throw "install failed $code" }
-          $dir = "$env:LOCALAPPDATA\Programs\Drivepull"
-          $exe = "$dir\DRIVEPULL.exe"
-          $lnk = @("$([Environment]::GetFolderPath('Programs'))\Drivepull.lnk", "$([Environment]::GetFolderPath('Desktop'))\Drivepull.lnk")
-          foreach ($f in @($exe) + $lnk) { if (-not (Test-Path $f)) { throw "missing $f" } }
-          $env:QT_QPA_PLATFORM = "offscreen"
-          if ((Run $exe @("--selftest-player","tests\data\prores4444_moov_end.mov")) -ne 0) { throw "installed exe selftest failed" }
-          Remove-Item Env:QT_QPA_PLATFORM
-          # 창이 켜지고, 두 번째 실행은 바로 끝나는지
-          $a = Start-Process $exe -PassThru; Start-Sleep 12
-          if ($a.HasExited) { throw "app exited early $($a.ExitCode)" }
-          $b = Start-Process $exe -PassThru
-          if (-not $b.WaitForExit(20000)) { throw "second instance kept running" }
-          if ($a.HasExited) { throw "first instance died" }
-          Write-Host "INSTALLER_OK single instance ok"
-          $a.Kill(); $a.WaitForExit()
-          Run "$dir\unins000.exe" @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART") | Out-Null
-          Start-Sleep 5
-          if (Test-Path $exe) { throw "uninstall left exe" }
-          Write-Host "INSTALLER_OK uninstall ok, size $([int]((Get-Item dist\DRIVEPULL_Setup.exe).Length/1MB))MB"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools\installer_test.ps1
 
       # 실제 Windows 글꼴로 그린 화면 (디자인 확인용)
       - name: UI screenshots

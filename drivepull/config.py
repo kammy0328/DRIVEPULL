@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 
 
 def app_dir() -> Path:
@@ -45,13 +45,13 @@ class Settings:
     folder_underscore: bool = True   # 저장할 때 폴더 이름의 띄어쓰기를 _ 로
     keep_awake: bool = True          # 다운로드 중 PC 절전 방지
     notify_done: bool = True         # 다운로드 끝나면 Windows 알림
-    check_updates: bool = True       # 새 버전 알림
+    check_updates: bool = True       # 새 버전 자동 확인·미리 받기
     watch_minutes: int = 10          # 링크 감시 확인 간격(분)
     watch_in_tray: bool = False      # 감시 중이면 창을 닫아도 트레이에서 계속
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""
-    last_save_dir: str = ""
+    last_save_dir: str = ""          # 폴더 선택 창이 처음 여는 위치 (자동으로 고르지는 않음)
     window_geometry: str = ""
     extra: dict = field(default_factory=dict)
 

@@ -42,6 +42,13 @@ QToolTip {{ background: {PANEL2}; border: 1px solid {LINE}; padding: 6px 8px; }}
 #sectionTitle {{ font-size: 16px; font-weight: 700; }}
 #badge {{ color: {ON_ACCENT}; background: {ACCENT}; border-radius: 8px; padding: 7px 12px; font-weight: 700; }}
 #emptyTitle {{ font-size: 18px; font-weight: 700; }}
+#toast {{ background: #303030; border: 1px solid {LINE}; border-radius: 10px; }}
+#toast[error="true"] {{ background: #3a2523; border-color: {ERR}; }}
+QPushButton#dest {{ text-align: left; background: {PANEL2}; padding: 8px 30px 8px 12px; }}
+QPushButton#dest:hover {{ background: {HOVER}; }}
+QPushButton#dest[empty="true"] {{ background: transparent; border: 1px dashed {LINE}; color: {TEXT}; }}
+QPushButton#dest[empty="true"]:hover {{ border-color: {MUTED}; background: {PANEL}; }}
+#groupTitle {{ color: {MUTED}; font-size: 12px; }}
 #footer {{ border-top: 1px solid {BORDER}; }}
 
 QLineEdit {{
@@ -71,11 +78,11 @@ QPushButton#primary:disabled {{ background: {PANEL2}; color: {FAINT}; }}
 QPushButton#ghost {{ background: transparent; color: {MUTED}; padding: 7px 9px; }}
 QPushButton#ghost:hover {{ color: {TEXT}; background: {PANEL2}; }}
 QPushButton#tab {{
-    background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0;
-    padding: 7px 2px 6px 2px; margin-right: 16px; color: {MUTED}; font-size: 14px;
+    background: transparent; border: none; border-radius: 0;
+    padding: 7px 4px 9px 4px; color: {MUTED}; font-size: 14px;
 }}
 QPushButton#tab:hover {{ color: {TEXT}; }}
-QPushButton#tab:checked {{ color: {TEXT}; font-weight: 700; border-bottom-color: {ACCENT}; }}
+QPushButton#tab:checked {{ color: {TEXT}; }}
 QPushButton#seg {{ background: transparent; border: none; border-radius: 6px; padding: 5px 11px; color: {MUTED}; }}
 QPushButton#seg:hover {{ color: {TEXT}; }}
 QPushButton#seg:checked {{ background: #3a3a3a; color: {TEXT}; }}
@@ -115,7 +122,7 @@ QComboBox::down-arrow {{ image: url("{down_svg}"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ background: {PANEL2}; border: 1px solid {LINE}; selection-background-color: #3a3a3a; outline: none; }}
 QSpinBox {{ background: {PANEL2}; border: 1px solid transparent; border-radius: 8px; padding: 7px 26px 7px 11px; }}
 QSpinBox QLineEdit, QSpinBox QLineEdit:hover, QSpinBox QLineEdit:focus {{
-    background: transparent; border: none; padding: 0 0 0 9px; }}
+    background: transparent; border: none; padding: 0; }}
 QSpinBox:focus {{ border-color: #6a6a6a; }}
 QSpinBox::up-button, QSpinBox::down-button {{ subcontrol-origin: border; width: 24px; border: none; background: transparent; }}
 QSpinBox::up-button {{ subcontrol-position: top right; margin-top: 3px; }}

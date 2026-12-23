@@ -7,7 +7,7 @@ import threading
 import time
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QKeySequence
+from PySide6.QtGui import QAction, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
                                QToolButton,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -19,14 +19,16 @@ from ..drive import DriveItem, list_link, parse_links, probe_public_sizes
 from ..power import keep_awake
 from ..engine import STATUS_LABEL, UNFINISHED
 from ..service import Service
+from ..updater import Updater
 from . import style
 from .columns import Columns
 from .logo import LogoMark
+from .motion import DropOverlay, TabLine, Toast
 from .grid import ThumbGrid, info_text, sort_value
 from .settings_dialog import SettingsDialog
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
-from .widgets import (PROGRESS_ROLE, STATUS_ROLE, FadeIn, ProgressDelegate, Spinner, fmt_eta,
+from .widgets import (PROGRESS_ROLE, STATUS_ROLE, FadeIn, MenuButton, ProgressDelegate, Spinner, fmt_eta,
                       fmt_size, fmt_speed, make_icon, natural_key)
 
 ITEM_ROLE = Qt.UserRole + 1
@@ -126,7 +128,7 @@ class Bridge(QObject):
     size_found = Signal(str, object)         # drive id, size
     login_done = Signal(str)                 # error ("" = 성공)
     watch_new = Signal(str, list)            # 감시 이름, 새 파일 이름들
-    update_found = Signal(object)            # 새 버전 정보
+    update_changed = Signal()                # 업데이트 상태 바뀜
 
 
 def _ext(name: str) -> str:
@@ -145,9 +147,10 @@ class MainWindow(QMainWindow):
         self.bridge.size_found.connect(self._on_size)
         self.bridge.login_done.connect(self._on_login_done)
         self.bridge.watch_new.connect(self._on_watch_new)
-        self.bridge.update_found.connect(self._on_update_found)
+        self.bridge.update_changed.connect(self._on_update_state)
+        self.updater = Updater(self.bridge.update_changed.emit)
+        self.update_path = ""       # 값이 있으면 창이 닫힌 뒤 업데이트 적용
         self.svc.watcher.on_new = lambda w, names: self.bridge.watch_new.emit(w.name, names)
-        self._update = None
         self._links = []
         self._hist_ver = -1
         self._quitting = False
@@ -163,6 +166,10 @@ class MainWindow(QMainWindow):
         self.resize(1120, 760)
         self.setMinimumSize(1000, 560)
         self._build()
+        # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
+        # (화면이 다 만들어진 뒤에 켜야 함)
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().installEventFilter(self)
         self._update_account()
         self._summary_timer = QTimer(self, singleShot=True, interval=80, timeout=self._update_summary)
         self._folder_timer = QTimer(self, singleShot=True, interval=300, timeout=self._recalc_folder_sizes)
@@ -176,7 +183,12 @@ class MainWindow(QMainWindow):
         self._update_timer.start()
         QTimer.singleShot(3000, self._check_update)
         self._refresh_downloads()
-        if self.svc.manager.partial_tasks():
+        resume = self.s.extra.pop("resume_after_update", None)
+        if resume is not None:
+            self.s.save()
+            self.svc.manager.resume(resume)
+            QTimer.singleShot(600, lambda: self._toast(f"{APP_VERSION}로 업데이트했어요"))
+        elif self.svc.manager.partial_tasks():
             if self.s.cleanup_on_exit:
                 QTimer.singleShot(400, self._ask_leftovers)
             else:
@@ -195,7 +207,8 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
         logo = QLabel("Drivepull")
         logo.setObjectName("logo")
-        top.addWidget(LogoMark(20))
+        self.mark = LogoMark(20)
+        top.addWidget(self.mark)
         top.addSpacing(4)
         top.addWidget(logo)
         top.addSpacing(26)
@@ -209,7 +222,9 @@ class MainWindow(QMainWindow):
             b.setCursor(Qt.PointingHandCursor)
             self.seg_group.addButton(b, i)
             top.addWidget(b)
+            top.addSpacing(14)
         self.seg_files.setChecked(True)
+        self.tab_line = TabLine(root, [self.seg_files, self.seg_dl, self.seg_watch])
         self.seg_group.idClicked.connect(self._switch_page)
         top.addStretch(1)
         self.update_btn = QPushButton()
@@ -252,12 +267,6 @@ class MainWindow(QMainWindow):
         link_row.addWidget(self.load_btn)
         v.addWidget(self.link_field)
 
-        self.msg = QLabel("")
-        self.msg.setObjectName("muted")
-        self.msg.setWordWrap(True)
-        self.msg.hide()
-        v.addWidget(self.msg)
-
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_files_page())
         self.pages.addWidget(self._build_dl_page())
@@ -265,6 +274,10 @@ class MainWindow(QMainWindow):
         self.watch_page.open_link.connect(self._open_watch_link)
         self.pages.addWidget(self.watch_page)
         v.addWidget(self.pages, 1)
+        self.toast = Toast(root)
+        self.drop = DropOverlay(root)
+        self.setAcceptDrops(True)
+        QShortcut(QKeySequence.Paste, self, self._paste_link)   # 입력칸 밖에서도 Ctrl+V 로 바로 불러오기
         self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
     def _build_files_page(self) -> QWidget:
@@ -278,8 +291,6 @@ class MainWindow(QMainWindow):
         self.root_lbl.setObjectName("sectionTitle")
         self.root_lbl.setMinimumWidth(60)
         head.addWidget(self.root_lbl)
-        self.list_spin = Spinner(16)
-        head.addWidget(self.list_spin)
         self.count_lbl = QLabel("")
         self.count_lbl.setObjectName("muted")
         head.addWidget(self.count_lbl)
@@ -363,18 +374,13 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.tree)
         self.view_stack.addWidget(self.grid)
         self.view_stack.addWidget(self._build_empty())
+        self._view_fades = [FadeIn(self.view_stack.widget(i)) for i in range(2)]
         v.addWidget(self.view_stack, 1)
         # 시작은 항상 목록 보기 (썸네일은 버튼으로 전환)
         self.view_group.button(0).setChecked(True)
         self.view_stack.setCurrentIndex(2)   # 불러오기 전에는 안내 화면
-        self._list_tools = [vw, self.sort_combo, self.sort_dir, self.filter, b_all, b_none, b_watch]
-        for x in self._list_tools:
-            x.hide()
-        # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
-        from PySide6.QtWidgets import QApplication
-        QApplication.instance().installEventFilter(self)
 
-        bottom = QFrame()
+        self.footer = bottom = QFrame()
         bottom.setObjectName("footer")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(0, 12, 0, 0)
@@ -382,12 +388,14 @@ class MainWindow(QMainWindow):
         lbl = QLabel("저장 위치")
         lbl.setObjectName("muted")
         bl.addWidget(lbl)
-        self.dest_lbl = QLabel(self.s.last_save_dir)
-        self.dest_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        bl.addWidget(self.dest_lbl, 1)
-        ch = QPushButton("변경")
-        ch.clicked.connect(self._choose_dest)
-        bl.addWidget(ch)
+        self.dest_menu = QMenu(self)
+        self.dest_btn = MenuButton(self.dest_menu)
+        self.dest_btn.setObjectName("dest")
+        self.dest_btn.setCursor(Qt.PointingHandCursor)
+        self.dest_btn.setMinimumWidth(200)
+        self.dest_menu.aboutToShow.connect(self._fill_dest_menu)
+        bl.addWidget(self.dest_btn, 1)
+        self._set_dest("")
         self.keep_struct = QCheckBox("폴더 구조 유지")
         self.keep_struct.setChecked(self.s.keep_folder_structure)
         self.keep_struct.toggled.connect(self._keep_struct_changed)
@@ -408,6 +416,9 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self._start_download)
         bl.addWidget(self.start_btn)
         v.addWidget(bottom)
+        self._list_tools = [self.footer, vw, self.sort_combo, self.sort_dir, self.filter, b_all, b_none, b_watch]
+        for x in self._list_tools:       # 목록이 없을 때는 고를 것도 없으니 숨김
+            x.hide()
         return w
 
     def _build_empty(self) -> QWidget:
@@ -415,23 +426,40 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(w)
         v.setSpacing(8)
         v.addStretch(4)
-        v.addWidget(LogoMark(44, style.LINE), 0, Qt.AlignHCenter)
+        self.empty_mark = LogoMark(44, "#5a5a5a")
+        v.addWidget(self.empty_mark, 0, Qt.AlignHCenter)
         v.addSpacing(10)
         self.empty_title = QLabel("드라이브 링크를 붙여넣으세요")
         self.empty_title.setObjectName("emptyTitle")
-        self.empty_sub = QLabel("붙여넣으면 파일 목록이 바로 열려요")
+        self.empty_sub = QLabel("Ctrl+V로 붙여넣거나 창에 끌어다 놓으면 목록이 바로 열려요")
+        self.empty_sub.setWordWrap(True)
+        self.empty_sub.setAlignment(Qt.AlignCenter)
+        self.empty_sub.setMinimumWidth(520)
+        self._empty_kind = "start"
         self.empty_sub.setObjectName("muted")
         for x in (self.empty_title, self.empty_sub):
             v.addWidget(x, 0, Qt.AlignHCenter)
+        self.clip_btn = QPushButton("복사한 링크 불러오기")
+        self.clip_btn.setObjectName("primary")
+        self.clip_btn.setCursor(Qt.PointingHandCursor)
+        self.clip_btn.clicked.connect(self._paste_link)
+        self.clip_btn.hide()
+        v.addSpacing(10)
+        v.addWidget(self.clip_btn, 0, Qt.AlignHCenter)
         v.addStretch(5)
         return w
 
-    def _show_list(self, on: bool, title: str = "", sub: str = ""):
+    def _show_list(self, on: bool, title: str = "", sub: str = "", loading: bool = False):
         """목록이 있으면 선택한 보기로, 없으면(불러오기 전·실패) 안내 화면으로."""
         for x in self._list_tools:
             x.setVisible(on)
+        self._empty_kind = "loading" if loading else "list" if on else "failed"
+        self.clip_btn.hide()
+        self.empty_mark.set_active(loading)
         if on:
-            self.view_stack.setCurrentIndex(self.view_group.checkedId())
+            i = self.view_group.checkedId()
+            self.view_stack.setCurrentIndex(i)
+            self._view_fades[i].play()
         else:
             self.empty_title.setText(title)
             self.empty_sub.setText(sub)
@@ -465,7 +493,8 @@ class MainWindow(QMainWindow):
         self.dl.setUniformRowHeights(True)
         self.dl.setTextElideMode(Qt.ElideMiddle)
         self.dl.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.dl.setItemDelegateForColumn(2, ProgressDelegate(self.dl))
+        self.dl_bar = ProgressDelegate(self.dl)
+        self.dl.setItemDelegateForColumn(2, self.dl_bar)
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
@@ -481,7 +510,7 @@ class MainWindow(QMainWindow):
         self.dl.itemDoubleClicked.connect(lambda it, _: self._open_folder([it.data(0, ITEM_ROLE)]))
         v.addWidget(self.dl, 1)
 
-        self.empty_dl = QLabel("다운로드할 파일을 선택하면 여기에 표시됩니다")
+        self.empty_dl = QLabel("받는 파일이 여기에 나와요\n파일 선택에서 받을 파일을 고르세요")
         self.empty_dl.setObjectName("muted")
         self.empty_dl.setAlignment(Qt.AlignCenter)
         v.addWidget(self.empty_dl)
@@ -492,14 +521,61 @@ class MainWindow(QMainWindow):
         if self.pages.currentIndex() != i:
             self.pages.setCurrentIndex(i)
             self._fades[i].play()
-        self.seg_group.button(i).setChecked(True)
+        b = self.seg_group.button(i)
+        b.setChecked(True)
+        self.tab_line.move_to(b)
 
     def _toast(self, text: str, error: bool = False):
-        self.msg.setText(text)
-        self.msg.setStyleSheet(f"color: {style.ERR if error else style.MUTED};")
-        self.msg.show()
-        if not error:
-            QTimer.singleShot(6000, lambda: self.msg.text() == text and self.msg.hide())
+        self.toast.popup(text, error)
+
+    # ---- 링크 넣기: 붙여넣기, 끌어다 놓기
+    @staticmethod
+    def _clip_links() -> str:
+        from PySide6.QtWidgets import QApplication
+        text = QApplication.clipboard().text()
+        return text if "google.com" in text and parse_links(text) else ""
+
+    def _put_links(self, text: str):
+        self.link.setText("")
+        self._prev_text = ""
+        self.link.setText(text)
+        self._on_link_edited(text)
+
+    def _paste_link(self):
+        text = self._clip_links()
+        if text:
+            self._put_links(text)
+        else:
+            self._toast("클립보드에 드라이브 링크가 없어요")
+
+    def _refresh_clip_btn(self):
+        self.clip_btn.setVisible(self._empty_kind == "start" and bool(self._clip_links()))
+
+    @staticmethod
+    def _drag_text(e) -> str:
+        m = e.mimeData()
+        text = " ".join(u.toString() for u in m.urls()) if m.hasUrls() else m.text()
+        return text if "google.com" in text and parse_links(text) else ""
+
+    def dragEnterEvent(self, e):
+        if self._drag_text(e):
+            e.acceptProposedAction()
+            self.drop.set_on(True)
+
+    def dragLeaveEvent(self, e):
+        self.drop.set_on(False)
+
+    def dropEvent(self, e):
+        self.drop.set_on(False)
+        text = self._drag_text(e)
+        if text:
+            e.acceptProposedAction()
+            self._put_links(text)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._refresh_clip_btn()
 
     # ================================================================ 계정
     def _update_account(self):
@@ -590,16 +666,15 @@ class MainWindow(QMainWindow):
         cancel = self._cancel
         self._req += 1
         req = self._req
-        self.msg.hide()
+        self.toast.dismiss()
         self._switch_page(0)
         self.grid.set_root(None)
         self.tree.clear()
         self._id_to_items.clear()
         self.root_item = None
         self.root_lbl.setText("")
-        self._show_list(False, "목록을 불러오는 중이에요", "폴더가 많으면 조금 걸릴 수 있어요")
+        self._show_list(False, "목록을 불러오는 중이에요", "폴더가 많으면 조금 걸릴 수 있어요", loading=True)
         self.count_lbl.setText("")
-        self.list_spin.start()
         self.load_btn.setEnabled(False)
         self.start_btn.setEnabled(False)
         self.sel_lbl.setText("")
@@ -640,22 +715,22 @@ class MainWindow(QMainWindow):
 
     def _on_count(self, n: int, req: int):
         if req == self._req:
-            self.count_lbl.setText(f"{n:,}개 찾음")
+            self.empty_sub.setText(f"{n:,}개 찾았어요")
 
     def _on_listed(self, root: DriveItem | None, err: str, req: int, links: list):
         if req != self._req:
             return
-        self.list_spin.stop()
         self.load_btn.setEnabled(True)
         if root is None:
             self.root_lbl.setText("")
             self.count_lbl.setText("")
-            self._show_list(False, "목록을 불러오지 못했어요", "링크와 공유 설정을 확인한 뒤 다시 불러오세요")
-            self._toast(err, error=True)
+            self._show_list(False, "목록을 불러오지 못했어요", err)
             return
         if err:
             self._toast(f"일부 링크를 불러오지 못했어요: {err}", error=True)
         self.root_item = root
+        if {x.id for x in links} != {x.id for x in self._links}:
+            self._set_dest("")       # 다른 링크면 저장 위치를 새로 고르게 (엉뚱한 폴더에 받는 실수 방지)
         self._links = links
         self.grid.set_root(None)
         self.tree.blockSignals(True)
@@ -949,8 +1024,11 @@ class MainWindow(QMainWindow):
         self.view_group.button(i).setChecked(True)
         if self.view_stack.currentIndex() not in (i, 2):   # 2 = 안내 화면 (목록 없음)
             self.view_stack.setCurrentIndex(i)
+            self._view_fades[i].play()
 
     def eventFilter(self, obj, ev):
+        if obj is self.dest_btn and ev.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._elide_dest)
         if obj is self.link and ev.type() in (QEvent.FocusIn, QEvent.FocusOut):
             # 입력칸과 버튼이 한 상자라서 포커스 테두리는 바깥 상자에 표시
             self.link_field.setProperty("focused", ev.type() == QEvent.FocusIn)
@@ -990,12 +1068,48 @@ class MainWindow(QMainWindow):
             rec(self.tree.topLevelItem(i))
 
     # ================================================================ 다운로드 시작
-    def _choose_dest(self):
-        d = QFileDialog.getExistingDirectory(self, "저장 위치", self.s.last_save_dir)
+    # 저장 위치는 미리 고르지 않는다. 최근 폴더는 메뉴에서 한 번에 고를 수 있게만 보여준다.
+    def _set_dest(self, path: str):
+        self.save_dir = path
+        self.dest_btn.setProperty("empty", not path)
+        self.dest_btn.style().unpolish(self.dest_btn)
+        self.dest_btn.style().polish(self.dest_btn)
+        self.dest_btn.setToolTip(path)
+        self._elide_dest()
+
+    def _elide_dest(self):
+        fm = self.dest_btn.fontMetrics()
+        self.dest_btn.setText(fm.elidedText(self.save_dir, Qt.ElideMiddle, max(60, self.dest_btn.width() - 50))
+                              .replace("&", "&&") if self.save_dir else "저장 위치 선택")
+
+    def _fill_dest_menu(self):
+        self.dest_menu.clear()
+        self.dest_menu.addAction("폴더 선택…", self._choose_dest)
+        recent = [d for d in self.s.extra.get("recent_dirs", []) if os.path.isdir(d)]
+        if recent:
+            self.dest_menu.addSeparator()
+            t = self.dest_menu.addAction("최근 폴더")
+            t.setEnabled(False)
+            for d in recent:
+                self.dest_menu.addAction(d.replace("&", "&&"), lambda x=d: self._use_dest(x))
+
+    def _use_dest(self, d: str):
+        d = os.path.normpath(d)
+        self._set_dest(d)
+        self.s.last_save_dir = d
+        old = self.s.extra.get("recent_dirs", [])
+        self.s.extra["recent_dirs"] = ([d] + [x for x in old if x != d])[:6]
+        self.s.save()
+
+    def _choose_dest(self) -> bool:
+        d = QFileDialog.getExistingDirectory(self, "저장 위치 선택", self.s.last_save_dir)
         if d:
-            self.s.last_save_dir = os.path.normpath(d)
-            self.dest_lbl.setText(self.s.last_save_dir)
-            self.s.save()
+            self._use_dest(d)
+        return bool(d)
+
+    def _ensure_dest(self) -> bool:
+        """저장 위치를 안 골랐으면 폴더 선택 창을 띄운다. 취소하면 False."""
+        return bool(self.save_dir) or self._choose_dest()
 
     def _keep_struct_changed(self, on: bool):
         self.s.keep_folder_structure = on
@@ -1009,7 +1123,9 @@ class MainWindow(QMainWindow):
     def _start_download(self):
         if not self.root_item:
             return
-        dest = self.s.last_save_dir
+        if not self._ensure_dest():
+            return
+        dest = self.save_dir
         try:
             os.makedirs(dest, exist_ok=True)
         except OSError as e:
@@ -1049,11 +1165,13 @@ class MainWindow(QMainWindow):
             self._toast("이미 감시 중인 링크예요")
             self._switch_page(2)
             return
+        if not self._ensure_dest():
+            return
         files = [f for f in self.root_item.walk_files() if not f.unsupported and not f.blocked]
         left = [f for f in files if f.received != "received"]
         box = QMessageBox(self)
         box.setWindowTitle("링크 감시")
-        box.setText(f"'{self.root_item.name}'에 새로 올라오는 파일을 자동으로 받을게요.\n저장 위치: {self.s.last_save_dir}")
+        box.setText(f"'{self.root_item.name}'에 새로 올라오는 파일을 자동으로 받을게요.\n저장 위치: {self.save_dir}")
         only = box.addButton("새로 올라오는 것만", QMessageBox.AcceptRole)
         also = box.addButton(f"안 받은 {len(left):,}개도 지금 받기", QMessageBox.ActionRole) if left else None
         cancel = box.addButton("취소", QMessageBox.RejectRole)
@@ -1063,7 +1181,7 @@ class MainWindow(QMainWindow):
         hit = box.clickedButton()
         if hit not in (only, also) or hit is None:
             return
-        self.svc.watcher.add(self.root_item.name, self._links, self.s.last_save_dir, self.s.keep_folder_structure,
+        self.svc.watcher.add(self.root_item.name, self._links, self.save_dir, self.s.keep_folder_structure,
                              self.s.folder_underscore, self.root_item, include_existing=hit is also)
         self._switch_page(2)
         self.watch_page.refresh()
@@ -1083,44 +1201,67 @@ class MainWindow(QMainWindow):
             from PySide6.QtWidgets import QSystemTrayIcon
             self.tray.showMessage(title, text, QSystemTrayIcon.Information, 10000)
 
-    # ================================================================ 새 버전
+    # ================================================================ 업데이트
     def _check_update(self):
-        if not self.s.check_updates:
+        if self.s.check_updates:
+            self.updater.run()
+
+    def _on_update_state(self):
+        u = self.updater
+        if not u.info:
             return
-        from .. import updater
-
-        def run():
-            info = updater.check()
-            if info:
-                self.bridge.update_found.emit(info)
-        threading.Thread(target=run, daemon=True).start()
-
-    def _on_update_found(self, info: dict):
-        first = self._update is None or self._update["version"] != info["version"]
-        self._update = info
-        self.update_btn.setText(f"새 버전 {info['version']}")
-        self.update_btn.show()
-        if first and self.s.extra.get("update_seen") != info["version"]:
-            self.s.extra["update_seen"] = info["version"]
+        ver = u.info["version"]
+        self.update_btn.setText({"downloading": f"새 버전 받는 중 {u.progress * 100:.0f}%",
+                                 "ready": f"{ver} 업데이트"}.get(u.state, f"새 버전 {ver}"))
+        self.update_btn.setVisible(u.state != "idle")
+        if u.state in ("ready", "found") and self.s.extra.get("update_seen") != ver:
+            self.s.extra["update_seen"] = ver
             self.s.save()
-            self._tray_message(f"Drivepull {info['version']}이 나왔어요", "앱 오른쪽 위에서 받을 수 있어요")
+            self._tray_message(f"Drivepull {ver} 준비됨" if u.state == "ready" else f"Drivepull {ver}이 나왔어요",
+                               "앱 오른쪽 위에서 업데이트할 수 있어요")
 
     def _show_update(self):
-        info = self._update
-        if not info:
+        u = self.updater
+        info = u.info
+        if not info or u.state == "downloading":
             return
+        ready = u.state == "ready"
         box = QMessageBox(self)
-        box.setWindowTitle("새 버전")
-        box.setText(f"Drivepull {info['version']}을 받을 수 있어요. (지금 {APP_VERSION})")
+        box.setWindowTitle("업데이트")
+        box.setText(f"Drivepull {APP_VERSION} → {info['version']}")
         notes = info["notes"]
-        box.setInformativeText((notes[:900] + ("…" if len(notes) > 900 else "")) or "")
-        get = box.addButton("브라우저로 받기", QMessageBox.AcceptRole)
+        text = notes[:900] + ("…" if len(notes) > 900 else "")
+        busy = any(t.status in UNFINISHED for t in self.svc.manager.snapshot())
+        if ready and busy:
+            text += "\n\n받던 파일은 업데이트한 뒤 자동으로 이어받아요."
+        box.setInformativeText(text)
+        go = box.addButton("업데이트하고 다시 시작" if ready else "브라우저로 받기", QMessageBox.AcceptRole)
         box.addButton("나중에", QMessageBox.RejectRole)
+        box.setDefaultButton(go)
         box.exec()
-        if box.clickedButton() is get:
+        if box.clickedButton() is not go:
+            return
+        if not ready:
             from PySide6.QtCore import QUrl
             from PySide6.QtGui import QDesktopServices
-            QDesktopServices.openUrl(QUrl(info["url"]))
+            QDesktopServices.openUrl(QUrl(info["url"] or info["page"]))
+            return
+        from ..updater import sha256
+        try:
+            ok = sha256(u.path) == info["sha256"]      # 받아둔 뒤 바뀌지 않았는지 실행 직전에 한 번 더
+        except OSError:
+            ok = False
+        if not ok:
+            u.state = "idle"
+            self.update_btn.hide()
+            self._check_update()
+            self._toast("받아둔 업데이트 파일에 문제가 있어서 다시 받을게요", error=True)
+            return
+        self.s.extra["resume_after_update"] = [t.uid for t in self.svc.manager.snapshot()
+                                               if t.status in RUNNING + ("queued", "waiting")]
+        self.update_path = str(u.path)
+        self._quitting = True
+        self.close()
 
     # ================================================================ 다운로드 목록
     def _refresh_downloads(self):
@@ -1194,7 +1335,15 @@ class MainWindow(QMainWindow):
         n_open = active + queued
         self.seg_dl.setText(f"다운로드 · {n_open}" if n_open else "다운로드")
         spd = self.svc.manager.total_speed()
+        self.dl_bar.wake()
+        self.mark.set_active(active > 0)
         parts = []
+        open_ = [t for t in tasks if t.status in RUNNING + ("queued", "waiting")]
+        if len(open_) > 1 and all(t.size for t in open_):
+            left = sum(max(0, t.size - t.done_bytes) for t in open_)
+            parts.append(f"남은 용량 {fmt_size(left)}")
+            if spd > 1:
+                parts.append(f"약 {fmt_eta(left / spd)}")
         if spd > 1:
             parts.append(f"전체 {fmt_speed(spd)}")
         if active:
@@ -1389,7 +1538,9 @@ class MainWindow(QMainWindow):
         active = [t for t in tasks if t.status in RUNNING]
         unfinished = [t for t in tasks if t.status in UNFINISHED]
         discard = False
-        if unfinished and self.s.cleanup_on_exit:
+        if self.update_path:
+            pass                    # 업데이트: 묻지 않고 받던 부분을 남겨둠 (다시 켜지면 이어받음)
+        elif unfinished and self.s.cleanup_on_exit:
             got = sum(t.done_bytes for t in unfinished)
             box = QMessageBox(self)
             box.setWindowTitle("종료")

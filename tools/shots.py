@@ -29,7 +29,6 @@ print("font:", QFontInfo(font).family(), app.platformName())
 G = 1 << 30
 s = Settings.load()
 s.check_updates = False
-s.last_save_dir = os.path.join(tmp, "촬영본")
 svc = Service(s)
 svc.manager._quit.set()
 names = ["A001_C001_1106.mov", "A001_C002_1106.mov", "퍼포먼스_최종 확인본.mov", "업로드 가능_티저_15s.mp4", "비하인드_스틸.zip"]
@@ -48,7 +47,7 @@ w.show()
 def shot(name, x=w):
     for _ in range(30):
         app.processEvents()
-    for f in w._fades:
+    for f in w._fades + w._view_fades:
         f.anim.stop()
         f.eff.setEnabled(False)
     app.processEvents()
@@ -60,6 +59,14 @@ w._req = 1
 w._on_listed(root, "", 1, [DriveLink("folder", "r")])
 w.tree.expandAll()
 shot("2_list")
+w._set_dest("D:\\2612_촬영본\\1113_전곡_스탭_전달용")
+w._toast("감시를 시작했어요. 앱이 켜져 있는 동안 확인해요.")
+w.toast.anim.setCurrentTime(9999)
+w.updater.info = {"version": "9.9.9", "notes": ""}
+w.updater.state = "ready"
+w._on_update_state()
+shot("2b_list_dest")
+w.toast.hide()
 for i, (st, done) in enumerate((("downloading", .4), ("paused", .3), ("done", 1), ("error", .2), ("queued", 0))):
     t = Task(name=names[i], dest=names[i], source={"id": str(i)}, size=9 * G)
     t.status, t.done_bytes = st, int(9 * G * done)
@@ -68,7 +75,7 @@ for i, (st, done) in enumerate((("downloading", .4), ("paused", .3), ("done", 1)
 w._switch_page(1)
 w._refresh_downloads()
 shot("3_download")
-svc.watcher.add("1113_전곡_스탭 전달용", [DriveLink("folder", "r")], s.last_save_dir, True, True, root, False)
+svc.watcher.add("1113_전곡_스탭 전달용", [DriveLink("folder", "r")], w.save_dir, True, True, root, False)
 w._switch_page(2)
 shot("4_watch")
 d = SettingsDialog(s, w)

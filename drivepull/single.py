@@ -43,7 +43,9 @@ class SingleInstance(QObject):
         if sys.platform == "win32":
             try:
                 import ctypes
-                self._mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX)
+                fn = ctypes.windll.kernel32.CreateMutexW
+                fn.restype = ctypes.c_void_p
+                self._mutex = fn(None, False, MUTEX)
             except Exception:  # noqa: BLE001
                 pass
         return True
@@ -58,3 +60,7 @@ class SingleInstance(QObject):
         if self.server is not None:
             self.server.close()
         self.lockfile.unlock()
+        if self._mutex:       # 설치 프로그램이 "실행 중"으로 보지 않게
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._mutex))
+            self._mutex = None

@@ -216,15 +216,67 @@ def test_failed_delete_retried_next_time(svc, quota):
 
 
 # ---- 새 버전
+BASE = "https://github.com/kammy0328/DRIVEPULL/releases/download/v0.90.0/"
+
+
+def release(**k):
+    return {"tag_name": "v0.90.0", "body": "노트", "html_url": "https://github.com/x",
+            "assets": [{"name": n, "browser_download_url": BASE + n, "digest": "sha256:" + "AB" * 32, "size": 5}
+                       for n in ("DRIVEPULL.exe", "DRIVEPULL_Setup.exe")], **k}
+
+
 def test_updater_pick():
-    base = "https://github.com/kammy0328/DRIVEPULL/releases/download/v0.10.0/"
-    d = {"tag_name": "v0.10.0", "body": "노트", "html_url": "https://github.com/x",
-         "assets": [{"name": n, "browser_download_url": base + n} for n in ("DRIVEPULL.exe", "DRIVEPULL_Setup.exe")]}
-    assert updater.pick(d, "0.9.0")["url"].endswith("/DRIVEPULL.exe")
-    assert updater.pick(d, "0.9.0", installed=True)["url"].endswith("/DRIVEPULL_Setup.exe")
-    assert updater.pick(d, "0.10.0") is None and updater.pick(d, "1.0") is None
-    d["assets"], d["html_url"] = [], "https://evil.example/x"
-    assert updater.pick(d, "0.9.0") is None
+    assert updater.pick(release(), "0.9.0")["url"].endswith("/DRIVEPULL.exe")
+    got = updater.pick(release(), "0.9.0", installed=True)
+    assert got["url"].endswith("/DRIVEPULL_Setup.exe") and got["sha256"] == "ab" * 32
+    assert updater.pick(release(), "0.90.0") is None and updater.pick(release(), "1.0") is None
+    assert updater.pick(release(assets=[], html_url="https://evil.example/x"), "0.9.0") is None
+
+
+class Resp:
+    status_code = 200
+    headers = {"Content-Length": "9"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, n):
+        yield b"new "
+        yield b"build"
+
+
+def test_update_download_verifies(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setattr(updater.requests, "get", lambda *a, **k: Resp())
+    good = hashlib.sha256(b"new build").hexdigest()
+    info = {"version": "0.90.0", "name": "DRIVEPULL.exe", "url": BASE, "size": 9, "sha256": good}
+    prog = []
+    p = updater.download(info, tmp_path / "u", prog.append)
+    assert p.read_bytes() == b"new build" and prog[-1] == 1.0
+    for bad in ({**info, "sha256": "0" * 64}, {**info, "sha256": ""}):     # 다르거나 검증값이 없으면 거부
+        with pytest.raises(ValueError):
+            updater.download(bad, tmp_path / "v")
+    assert not list((tmp_path / "v").glob("*")) if (tmp_path / "v").exists() else True
+
+
+def test_swap_and_rollback(tmp_path, monkeypatch):
+    exe, new = tmp_path / "내 앱.exe", tmp_path / "new.bin"
+    exe.write_bytes(b"old")
+    new.write_bytes(b"new")
+    updater.swap(str(exe), str(new))
+    assert exe.read_bytes() == b"new" and (tmp_path / "내 앱.exe.old").read_bytes() == b"old"
+    real = os.rename
+    monkeypatch.setattr(os, "rename", lambda a, b: (_ for _ in ()).throw(OSError("x")) if str(a).endswith(".new")
+                        else real(a, b))
+    with pytest.raises(OSError):
+        updater.swap(str(exe), str(new))
+    assert exe.exists()                       # 실패해도 실행할 앱은 남아 있어야 함
 
 
 # ---- 중복 실행
