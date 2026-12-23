@@ -26,11 +26,13 @@ def test_settings_dialog_opens_and_saves(monkeypatch):
     assert s.connections_per_file == 12 and s.auto_connections is False
 
 
-def test_page_not_dimmed():
+def test_page_not_dimmed(monkeypatch):
     """페이지 전환 효과가 끝나 있을 때는 화면이 원래 밝기여야 함."""
     from PySide6.QtWidgets import QApplication, QWidget
 
+    from drivepull.ui import motion
     from drivepull.ui.widgets import FadeIn
+    monkeypatch.setattr(motion, "enabled", lambda: True)
     QApplication.instance() or QApplication([])
     w = QWidget()
     f = FadeIn(w)
@@ -143,11 +145,13 @@ def _pump(app, sec, probe):
     return out
 
 
-def test_motion_is_gradual_and_settles(win):
+def test_motion_is_gradual_and_settles(win, monkeypatch):
     """탭 밑줄·진행 막대가 중간 값을 거쳐 움직이고, 끝나면 타이머가 멈춰서 CPU 를 쓰지 않아야 함."""
     from PySide6.QtWidgets import QApplication
 
     from drivepull.engine import Task
+    from drivepull.ui import motion
+    monkeypatch.setattr(motion, "enabled", lambda: True)
     app = QApplication.instance()
     _pump(app, 0.1, lambda: 0)
     xs = _pump(app, 0.5, lambda: win.tab_line.x()) if win._switch_page(1) is None else []
@@ -165,3 +169,17 @@ def test_motion_is_gradual_and_settles(win):
     t.done_bytes = 100
     _pump(app, 2.5, lambda: win._refresh_downloads())
     assert not win.dl_bar.timer.isActive() and not win.mark._timer.isActive()
+
+
+def test_motion_off_changes_at_once(win, monkeypatch):
+    """Windows 에서 애니메이션을 끈 PC: 움직임 없이 바로 바뀌고 화면이 흐려진 채 남지 않아야 함."""
+    from drivepull.engine import Task
+    from drivepull.ui import motion
+    monkeypatch.setattr(motion, "enabled", lambda: False)
+    win._switch_page(1)
+    assert win.tab_line.geometry() == win.tab_line._target() and not win._fades[1].eff.isEnabled()
+    win.svc.manager.tasks.append(Task(name="a", dest="a", source={"id": "a"}, size=100, status="downloading"))
+    win._refresh_downloads()
+    assert not win.mark._timer.isActive()
+    win._toast("알림")
+    assert win.toast.text() == "알림"
