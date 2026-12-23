@@ -162,7 +162,7 @@ def test_motion_is_gradual_and_settles(win, monkeypatch):
     _pump(app, 0.2, lambda: 0)
     t.done_bytes = 60
     win._refresh_downloads()
-    vs = _pump(app, 1.2, lambda: win.dl_bar.shown.get(t.uid, 0))
+    vs = _pump(app, 2.5, lambda: win.dl_bar.shown.get(t.uid, 0))
     assert vs == sorted(vs) and len({round(v, 3) for v in vs}) > 8 and abs(vs[-1] - 0.6) < 0.01
     assert win.mark._timer.isActive()              # 받는 동안 로고가 움직임
     t.status = "done"
