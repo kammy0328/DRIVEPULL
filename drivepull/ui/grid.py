@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
@@ -9,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QListWidg
                                QPushButton, QSlider, QStyle, QStyledItemDelegate, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import style
+from . import motion, style
 from .widgets import fmt_size, natural_key
 
 TREE_ROLE = Qt.UserRole + 20
@@ -124,7 +125,9 @@ class CardDelegate(QStyledItemDelegate):
             s = img.size().scaled(th.size().toSize(), Qt.KeepAspectRatio)
             target = QRectF(th.center().x() - s.width() / 2, th.center().y() - s.height() / 2,
                             s.width(), s.height())
+            p.setOpacity(self.grid.thumb_alpha(preview.id))
             p.drawImage(target, img)
+            p.setOpacity(1.0)
             if it.is_folder:
                 p.fillRect(th, QColor(0, 0, 0, 130))
                 self._folder_glyph(p, th, small=True)
@@ -361,6 +364,8 @@ class ThumbGrid(QWidget):
         self.empty.hide()
 
         self._vis_timer = QTimer(self, singleShot=True, interval=120, timeout=self._request_visible)
+        self._born: dict[str, float] = {}
+        self._fade_timer = QTimer(self, interval=33, timeout=self._fade_step)
         loader.loaded.connect(self._on_loaded)
         QShortcut(QKeySequence(Qt.Key_Space), self.view, self._toggle_selected)
         QShortcut(QKeySequence(Qt.Key_Backspace), self.view, self.go_up)
@@ -536,7 +541,24 @@ class ThumbGrid(QWidget):
                     items.append(it)
         self.loader.request(items)
 
-    def _on_loaded(self, _fid: str):
+    FADE = 0.22
+
+    def _on_loaded(self, fid: str):
+        if motion.enabled():
+            self._born[fid] = time.monotonic()
+            self._fade_timer.start()
+        self.view.viewport().update()
+
+    def thumb_alpha(self, fid: str) -> float:
+        """방금 받은 썸네일은 서서히 나타남."""
+        t = self._born.get(fid)
+        return 1.0 if t is None else max(0.05, min(1.0, (time.monotonic() - t) / self.FADE))
+
+    def _fade_step(self):
+        now = time.monotonic()
+        self._born = {k: t for k, t in self._born.items() if now - t < self.FADE}
+        if not self._born:
+            self._fade_timer.stop()
         self.view.viewport().update()
 
     def refresh_checks(self, sizes_changed: bool = False):

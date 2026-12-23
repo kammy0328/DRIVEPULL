@@ -1,24 +1,31 @@
 """DRIVEPULL 로고: 여러 연결(나란한 막대)이 모여 아래쪽 화살표가 되는 모양."""
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt
+import math
+
+from PySide6.QtCore import QElapsedTimer, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QWidget
 
-from . import style
+from . import motion, style
 
 BARS = (0.42, 0.70, 1.0, 0.70, 0.42)
 BARS_SMALL = (0.56, 1.0, 0.56)      # 20px 이하: 막대 3개라야 뭉개지지 않음
 FILL = 0.62                         # 막대 폭 / 간격
 
 
-def draw_mark(p: QPainter, r: QRectF, color: str, small: bool = False) -> None:
+def draw_mark(p: QPainter, r: QRectF, color: str, small: bool = False, flow: float | None = None,
+              amount: float = 1.0) -> None:
+    """flow(초)가 있으면 막대가 차례로 흘러내리는 움직임. amount 0 이면 멈춘 모양."""
     bars = BARS_SMALL if small else BARS
     pitch = r.width() / (len(bars) - 1 + FILL)
     w = pitch * FILL
     p.setPen(Qt.NoPen)
     p.setBrush(QColor(color))
     for i, h in enumerate(bars):
+        if flow is not None:
+            wave = 0.5 + 0.5 * math.sin(flow * 5.0 - abs(i - len(bars) // 2) * 0.9)
+            h *= 1 - 0.55 * amount * wave
         p.drawRoundedRect(QRectF(r.x() + i * pitch, r.y(), w, h * r.height()), w / 2, w / 2)
 
 
@@ -45,8 +52,29 @@ class LogoMark(QWidget):
         super().__init__(parent)
         self._c = color
         self.setFixedSize(QSize(size, size))
+        self._on = False
+        self._amt = 0.0
+        self._t = QElapsedTimer()
+        self._timer = QTimer(self, interval=33, timeout=self._tick)
+
+    def set_active(self, on: bool):
+        """받는 중·불러오는 중이면 막대가 움직인다. 멈출 때는 원래 모양으로 부드럽게 돌아온다."""
+        if on == self._on or (on and not motion.enabled()):
+            return
+        self._on = on
+        if on and not self._timer.isActive():
+            self._t.start()
+            self._timer.start()
+
+    def _tick(self):
+        self._amt += ((1.0 if self._on else 0.0) - self._amt) * 0.12
+        if not self._on and self._amt < 0.01:
+            self._amt = 0.0
+            self._timer.stop()
+        self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        draw_mark(p, QRectF(self.rect()).adjusted(1, 1, -1, -1), self._c)
+        draw_mark(p, QRectF(self.rect()).adjusted(1, 1, -1, -1), self._c,
+                  flow=self._t.elapsed() / 1000 if self._amt else None, amount=self._amt)

@@ -9,6 +9,7 @@ from PySide6.QtCore import QByteArray, QObject, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
+from . import updater
 from .config import APP_NAME, Settings, app_dir
 from .service import Service
 from .single import SingleInstance
@@ -60,6 +61,8 @@ def selftest_player(path: str) -> int:
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-player":
         return selftest_player(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-update":
+        return 0 if updater.apply(os.path.abspath(sys.argv[2])) else 4   # CI: 실제 교체·재실행 확인
     if sys.platform == "win32":
         try:
             import ctypes
@@ -78,6 +81,7 @@ def main() -> int:
     if os.path.exists(icon):
         app.setWindowIcon(QIcon(icon))
 
+    updater.cleanup_old()
     single = SingleInstance()
     if not single.acquire():
         return 0          # 이미 켜져 있음: 그 창을 앞으로 가져오고 끝
@@ -101,6 +105,8 @@ def main() -> int:
     code = app.exec()
     svc.finish()
     single.release()
+    if win.update_path:            # "업데이트하고 다시 시작"을 누른 경우
+        updater.apply(win.update_path)
     return code
 
 

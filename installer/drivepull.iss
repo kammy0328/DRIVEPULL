@@ -1,4 +1,4 @@
-; Drivepull 설치 패키지 (Inno Setup 6). 관리자 권한 없이 사용자 폴더에 설치한다.
+; Drivepull 설치 패키지 (Inno Setup 6). C:\Program Files\Drivepull 에 설치 (설치할 때 폴더 변경 가능).
 #ifndef AppVer
   #define AppVer "0.0.0"
 #endif
@@ -12,8 +12,8 @@ AppPublisher=DIAP
 AppPublisherURL=https://github.com/kammy0328/DRIVEPULL
 DefaultDirName={autopf}\Drivepull
 DisableProgramGroupPage=yes
-DisableDirPage=auto
-PrivilegesRequired=lowest
+DisableDirPage=no
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
@@ -48,3 +48,24 @@ Name: "{autodesktop}\Drivepull"; Filename: "{app}\DRIVEPULL.exe"; AppUserModelID
 
 [Run]
 Filename: "{app}\DRIVEPULL.exe"; Description: "{cm:LaunchProgram,Drivepull}"; Flags: nowait postinstall skipifsilent
+; 앱 안에서 업데이트한 경우: 끝나면 원래 사용자 권한으로 다시 켬
+Filename: "{app}\DRIVEPULL.exe"; Flags: nowait runasoriginaluser; Check: IsUpdate
+
+[Code]
+const
+  OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B1F6A53-2D0E-4C59-9E0B-9D6E0B7C41A2}_is1';
+
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:update|0}') = '1';
+end;
+
+{ 0.9.0 은 사용자 폴더(AppData)에 설치됐다. 두 개가 같이 남지 않게 먼저 제거한다. 설정과 받은 기록은 그대로 남는다. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Cmd: String;
+  Code: Integer;
+begin
+  if (CurStep = ssInstall) and RegQueryStringValue(HKCU, OldKey, 'UninstallString', Cmd) then
+    Exec(RemoveQuotes(Cmd), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
