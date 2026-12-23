@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
@@ -14,9 +15,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..config import APP_NAME, APP_VERSION, Settings
-from ..drive import DriveItem, DriveLink, list_api, list_public, parse_links, probe_public_sizes
+from ..drive import DriveItem, list_link, parse_links, probe_public_sizes
 from ..power import keep_awake
-from ..engine import STATUS_LABEL, UNFINISHED, DownloadError
+from ..engine import STATUS_LABEL, UNFINISHED
 from ..service import Service
 from . import style
 from .columns import Columns
@@ -24,6 +25,7 @@ from .logo import LogoMark
 from .grid import ThumbGrid, info_text, sort_value
 from .settings_dialog import SettingsDialog
 from .thumbs import ThumbLoader
+from .watch_page import WatchPage
 from .widgets import (PROGRESS_ROLE, STATUS_ROLE, FadeIn, ProgressDelegate, Spinner, fmt_eta,
                       fmt_size, fmt_speed, make_icon, natural_key)
 
@@ -119,10 +121,12 @@ class RowActions(QWidget):
 
 
 class Bridge(QObject):
-    listed = Signal(object, str, int)        # root, error, request id
+    listed = Signal(object, str, int, list)  # root, error, request id, 링크들
     count = Signal(int, int)                 # 찾은 항목 수, request id
     size_found = Signal(str, object)         # drive id, size
     login_done = Signal(str)                 # error ("" = 성공)
+    watch_new = Signal(str, list)            # 감시 이름, 새 파일 이름들
+    update_found = Signal(object)            # 새 버전 정보
 
 
 def _ext(name: str) -> str:
@@ -140,6 +144,13 @@ class MainWindow(QMainWindow):
         self.bridge.count.connect(self._on_count)
         self.bridge.size_found.connect(self._on_size)
         self.bridge.login_done.connect(self._on_login_done)
+        self.bridge.watch_new.connect(self._on_watch_new)
+        self.bridge.update_found.connect(self._on_update_found)
+        self.svc.watcher.on_new = lambda w, names: self.bridge.watch_new.emit(w.name, names)
+        self._update = None
+        self._links = []
+        self._hist_ver = -1
+        self._quitting = False
         self.root_item: DriveItem | None = None
         self._req = 0
         self._cancel: threading.Event | None = None
@@ -150,7 +161,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1120, 760)
-        self.setMinimumSize(860, 560)
+        self.setMinimumSize(1000, 560)
         self._build()
         self._update_account()
         self._summary_timer = QTimer(self, singleShot=True, interval=80, timeout=self._update_summary)
@@ -161,6 +172,9 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._dl_timer = QTimer(self, interval=400, timeout=self._refresh_downloads)
         self._dl_timer.start()
+        self._update_timer = QTimer(self, interval=6 * 3600 * 1000, timeout=self._check_update)
+        self._update_timer.start()
+        QTimer.singleShot(3000, self._check_update)
         self._refresh_downloads()
         if self.svc.manager.partial_tasks():
             if self.s.cleanup_on_exit:
@@ -187,8 +201,9 @@ class MainWindow(QMainWindow):
         top.addSpacing(26)
         self.seg_files = QPushButton("파일 선택")
         self.seg_dl = QPushButton("다운로드")
+        self.seg_watch = QPushButton("링크 감시")
         self.seg_group = QButtonGroup(self)
-        for i, b in enumerate((self.seg_files, self.seg_dl)):
+        for i, b in enumerate((self.seg_files, self.seg_dl, self.seg_watch)):
             b.setObjectName("tab")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
@@ -197,6 +212,12 @@ class MainWindow(QMainWindow):
         self.seg_files.setChecked(True)
         self.seg_group.idClicked.connect(self._switch_page)
         top.addStretch(1)
+        self.update_btn = QPushButton()
+        self.update_btn.setObjectName("badge")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(self._show_update)
+        self.update_btn.hide()
+        top.addWidget(self.update_btn)
         self.login_spin = Spinner(16)
         top.addWidget(self.login_spin)
         self.account_btn = QPushButton()
@@ -240,8 +261,11 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_files_page())
         self.pages.addWidget(self._build_dl_page())
+        self.watch_page = WatchPage(self.svc, self.s)
+        self.watch_page.open_link.connect(self._open_watch_link)
+        self.pages.addWidget(self.watch_page)
         v.addWidget(self.pages, 1)
-        self._fades = [FadeIn(self.pages.widget(0)), FadeIn(self.pages.widget(1))]
+        self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
     def _build_files_page(self) -> QWidget:
         w = QWidget()
@@ -252,6 +276,7 @@ class MainWindow(QMainWindow):
         head = QHBoxLayout()
         self.root_lbl = QLabel("")
         self.root_lbl.setObjectName("sectionTitle")
+        self.root_lbl.setMinimumWidth(60)
         head.addWidget(self.root_lbl)
         self.list_spin = Spinner(16)
         head.addWidget(self.list_spin)
@@ -292,15 +317,18 @@ class MainWindow(QMainWindow):
         head.addWidget(self.sort_combo)
         head.addWidget(self.sort_dir)
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText("이름·확장자 검색 (예: .mov)")
-        self.filter.setFixedWidth(210)
+        self.filter.setPlaceholderText("검색 (예: .mov)")
+        self.filter.setFixedWidth(150)
         self.filter.textChanged.connect(self._apply_filter)
         head.addWidget(self.filter)
         b_all = QPushButton("전체 선택")
         b_all.clicked.connect(lambda: self._check_all(True))
         b_none = QPushButton("선택 해제")
         b_none.clicked.connect(lambda: self._check_all(False))
-        for b in (b_all, b_none):
+        b_watch = QPushButton("감시 등록")
+        b_watch.setToolTip("이 링크를 주기적으로 확인해서 새로 올라온 파일만 받기")
+        b_watch.clicked.connect(self._add_watch)
+        for b in (b_all, b_none, b_watch):
             b.setObjectName("ghost")
             head.addWidget(b)
         v.addLayout(head)
@@ -339,7 +367,7 @@ class MainWindow(QMainWindow):
         # 시작은 항상 목록 보기 (썸네일은 버튼으로 전환)
         self.view_group.button(0).setChecked(True)
         self.view_stack.setCurrentIndex(2)   # 불러오기 전에는 안내 화면
-        self._list_tools = [vw, self.sort_combo, self.sort_dir, self.filter, b_all, b_none]
+        self._list_tools = [vw, self.sort_combo, self.sort_dir, self.filter, b_all, b_none, b_watch]
         for x in self._list_tools:
             x.hide()
         # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
@@ -577,33 +605,24 @@ class MainWindow(QMainWindow):
         self.sel_lbl.setText("")
         api = self.svc.api()
 
-        def list_one(link, prog):
-            if api.usable:
-                return list_api(api, link, prog, cancel)
-            if link.kind == "unknown":
-                try:
-                    return list_public(DriveLink("folder", link.id, link.resource_key), prog, cancel)
-                except DownloadError:
-                    return list_public(DriveLink("file", link.id, link.resource_key), prog, cancel)
-            return list_public(link, prog, cancel)
-
         def run():
             hint = "  (비공개 폴더라면 오른쪽 위에서 구글 로그인 후 다시 불러오세요)" \
                 if not api.usable and not self.svc.auth.logged_in else ""
             base = [0]
             prog = lambda n: self.bridge.count.emit(base[0] + n, req)  # noqa: E731
-            roots, errors = [], []
+            roots, good, errors = [], [], []
             for i, link in enumerate(links, 1):
                 if cancel.is_set():
                     return
                 try:
-                    r = list_one(link, prog)
+                    r = list_link(api, link, prog, cancel)
                     roots.append(r)
+                    good.append(link)
                     base[0] += sum(1 for _ in r.walk_files())
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"{i}번째 링크: {str(e) or e.__class__.__name__}")
             if not roots:
-                self.bridge.listed.emit(None, " / ".join(errors) + hint, req)
+                self.bridge.listed.emit(None, " / ".join(errors) + hint, req, [])
                 return
             if len(roots) == 1:
                 root = roots[0]
@@ -612,7 +631,7 @@ class MainWindow(QMainWindow):
                 root = DriveItem(id="__links__", name=f"링크 {len(roots)}개", is_folder=True,
                                  children=roots, virtual=True,
                                  mode="api" if all(r.mode == "api" for r in roots) else "public")
-            self.bridge.listed.emit(root, (" / ".join(errors) + hint) if errors else "", req)
+            self.bridge.listed.emit(root, (" / ".join(errors) + hint) if errors else "", req, good)
             if not api.usable and not cancel.is_set():
                 files = [f for f in root.walk_files() if f.size is None]
                 probe_public_sizes(files, lambda it: self.bridge.size_found.emit(it.id, it.size), cancel)
@@ -623,7 +642,7 @@ class MainWindow(QMainWindow):
         if req == self._req:
             self.count_lbl.setText(f"{n:,}개 찾음")
 
-    def _on_listed(self, root: DriveItem | None, err: str, req: int):
+    def _on_listed(self, root: DriveItem | None, err: str, req: int, links: list):
         if req != self._req:
             return
         self.list_spin.stop()
@@ -637,6 +656,7 @@ class MainWindow(QMainWindow):
         if err:
             self._toast(f"일부 링크를 불러오지 못했어요: {err}", error=True)
         self.root_item = root
+        self._links = links
         self.grid.set_root(None)
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -673,7 +693,8 @@ class MainWindow(QMainWindow):
             q.setForeground(3, QColor(style.MUTED))
             for c in it.children:
                 self._make_item(c, q)
-            q.setCheckState(0, Qt.Checked if it.children else Qt.Unchecked)
+            if not it.children:       # 파일이 있으면 폴더 체크는 안쪽 상태로 자동 계산됨
+                q.setCheckState(0, Qt.Checked)
         else:
             q.setText(1, info_text(it))
             q.setText(2, fmt_size(it.size))
@@ -684,13 +705,16 @@ class MainWindow(QMainWindow):
             if it.unsupported:
                 q.setFlags(q.flags() & ~Qt.ItemIsUserCheckable & ~Qt.ItemIsEnabled)
                 q.setToolTip(0, "구글 형식이라 받을 수 없는 항목입니다")
+                q.setCheckState(0, Qt.Unchecked)
             else:
                 q.setFlags(q.flags() | Qt.ItemIsUserCheckable)
                 q.setCheckState(0, Qt.Checked)
-                if it.blocked:
-                    self._mark_blocked(q)
                 if it.export_mime:
                     q.setToolTip(0, "구글 문서 → 오피스 파일로 내보내기")
+                if it.blocked:
+                    self._mark_blocked(q)
+                else:
+                    self._mark_received(q, first=True)
         return q
 
     def _mark_blocked(self, q: QTreeWidgetItem):
@@ -701,12 +725,50 @@ class MainWindow(QMainWindow):
         q.setToolTip(0, "소유자가 다운로드를 막아둔 파일이에요. 드라이브에서 보기만 할 수 있어요.\n"
                         "더블클릭하면 드라이브 미리보기를 브라우저로 열어요.")
 
+    def _mark_received(self, q: QTreeWidgetItem, first: bool = False):
+        """이미 받은 파일은 흐리게 '받음'으로 표시하고 선택을 뺀다. 받은 뒤 바뀐 파일은 '변경됨'."""
+        it: DriveItem = q.data(0, ITEM_ROLE)
+        if it.is_folder or it.blocked or it.unsupported:
+            return
+        old, it.received = it.received, self.svc.history.state(it)
+        if it.received == old and not first:
+            return
+        info = info_text(it)
+        if it.received:
+            rec = self.svc.history.get(it.id) or {}
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec.get("at", 0)))
+            label = "받음" if it.received == "received" else "변경됨"
+            q.setText(1, f"{label} · {info}" if info else label)
+            q.setForeground(1, QColor(style.OK if it.received == "received" else style.WARN))
+            q.setToolTip(0, f"{when} 받음\n{rec.get('path', '')}"
+                         + ("\n그 뒤로 드라이브의 파일이 바뀌었어요" if it.received == "changed" else ""))
+        elif old:
+            q.setText(1, info)
+            q.setForeground(1, QColor(style.MUTED))
+            q.setToolTip(0, "")
+        q.setForeground(0, QColor(style.DIM if it.received == "received" else style.TEXT))
+        if it.received == "received":
+            q.setCheckState(0, Qt.Unchecked)
+        elif it.received == "changed" or old:
+            q.setCheckState(0, Qt.Checked)
+
+    def _sync_received(self):
+        """받기가 끝난 파일을 열려 있는 목록에 바로 반영."""
+        if self._hist_ver == self.svc.history.version:
+            return
+        self._hist_ver = self.svc.history.version
+        for qs in self._id_to_items.values():
+            for q in qs:
+                self._mark_received(q)
+        self.grid.refresh_checks()
+
     def _on_size(self, fid: str, size):
         for q in self._id_to_items.get(fid, []):
             q.setText(2, fmt_size(size))
             it = q.data(0, ITEM_ROLE)
             if it is not None and it.blocked and q.text(1) != "다운로드 막힘":
                 self._mark_blocked(q)
+            self._mark_received(q)
         self.grid.refresh_checks(sizes_changed=True)
         self._folder_timer.start()
         self._summary_timer.start()
@@ -953,15 +1015,118 @@ class MainWindow(QMainWindow):
         except OSError as e:
             self._toast(f"저장 위치를 만들 수 없어요: {e}", error=True)
             return
-        n = self.svc.enqueue(self.root_item, self._selected(), dest)
+        tasks = self.svc.plan(self._selected(), dest)
+        if not self._confirm_space(tasks):
+            return
+        n = self.svc.start(tasks)
         self._switch_page(1)
         self._refresh_downloads()
         self._toast(f"{n:,}개 파일을 다운로드 목록에 추가했어요")
+
+    def _confirm_space(self, tasks) -> bool:
+        """받기 전에 디스크 공간 확인. 모자라면 얼마가 모자란지 알려주고 물어본다."""
+        short = self.svc.shortage(tasks)
+        if not short:
+            return True
+        lines = [f"{where}  필요 {fmt_size(need)} / 남음 {fmt_size(free)} ({fmt_size(need - free)} 부족)"
+                 for where, need, free in short]
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("디스크 공간 부족")
+        box.setText("저장할 드라이브에 공간이 모자라요.\n\n" + "\n".join(lines))
+        box.setInformativeText("공간을 비우거나 저장 위치를 바꾼 뒤 받는 게 좋아요. 그대로 받으면 공간이 되는 파일까지만 받아요.")
+        go = box.addButton("그대로 받기", QMessageBox.AcceptRole)
+        stop = box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(stop)
+        box.exec()
+        return box.clickedButton() is go
+
+    # ================================================================ 링크 감시
+    def _add_watch(self):
+        if not self.root_item or not self._links:
+            return
+        if self.svc.watcher.find(self._links):
+            self._toast("이미 감시 중인 링크예요")
+            self._switch_page(2)
+            return
+        files = [f for f in self.root_item.walk_files() if not f.unsupported and not f.blocked]
+        left = [f for f in files if f.received != "received"]
+        box = QMessageBox(self)
+        box.setWindowTitle("링크 감시")
+        box.setText(f"'{self.root_item.name}'에 새로 올라오는 파일을 자동으로 받을게요.\n저장 위치: {self.s.last_save_dir}")
+        only = box.addButton("새로 올라오는 것만", QMessageBox.AcceptRole)
+        also = box.addButton(f"안 받은 {len(left):,}개도 지금 받기", QMessageBox.ActionRole) if left else None
+        cancel = box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(only)
+        box.setEscapeButton(cancel)
+        box.exec()
+        hit = box.clickedButton()
+        if hit not in (only, also) or hit is None:
+            return
+        self.svc.watcher.add(self.root_item.name, self._links, self.s.last_save_dir, self.s.keep_folder_structure,
+                             self.s.folder_underscore, self.root_item, include_existing=hit is also)
+        self._switch_page(2)
+        self.watch_page.refresh()
+        self._toast("감시를 시작했어요. 앱이 켜져 있는 동안 확인해요.")
+
+    def _open_watch_link(self, url: str):
+        self.link.setText(url)
+        self._load()
+
+    def _on_watch_new(self, name: str, files: list):
+        text = files[0] if len(files) == 1 else f"{files[0]} 외 {len(files) - 1}개"
+        self._toast(f"{name}: 새 파일 {len(files)}개를 받기 시작했어요")
+        self._tray_message(f"{name}에 새 파일 {len(files)}개", text)
+
+    def _tray_message(self, title: str, text: str):
+        if self.s.notify_done and self.tray is not None:
+            from PySide6.QtWidgets import QSystemTrayIcon
+            self.tray.showMessage(title, text, QSystemTrayIcon.Information, 10000)
+
+    # ================================================================ 새 버전
+    def _check_update(self):
+        if not self.s.check_updates:
+            return
+        from .. import updater
+
+        def run():
+            info = updater.check()
+            if info:
+                self.bridge.update_found.emit(info)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_update_found(self, info: dict):
+        first = self._update is None or self._update["version"] != info["version"]
+        self._update = info
+        self.update_btn.setText(f"새 버전 {info['version']}")
+        self.update_btn.show()
+        if first and self.s.extra.get("update_seen") != info["version"]:
+            self.s.extra["update_seen"] = info["version"]
+            self.s.save()
+            self._tray_message(f"Drivepull {info['version']}이 나왔어요", "앱 오른쪽 위에서 받을 수 있어요")
+
+    def _show_update(self):
+        info = self._update
+        if not info:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("새 버전")
+        box.setText(f"Drivepull {info['version']}을 받을 수 있어요. (지금 {APP_VERSION})")
+        notes = info["notes"]
+        box.setInformativeText((notes[:900] + ("…" if len(notes) > 900 else "")) or "")
+        get = box.addButton("브라우저로 받기", QMessageBox.AcceptRole)
+        box.addButton("나중에", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is get:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(info["url"]))
 
     # ================================================================ 다운로드 목록
     def _refresh_downloads(self):
         tasks = self.svc.manager.snapshot()
         self._track_batch(tasks)
+        self._sync_received()
         uids = {t.uid for t in tasks}
         for uid in list(self._dl_rows):
             if uid not in uids:
@@ -1010,8 +1175,7 @@ class MainWindow(QMainWindow):
             if t.status == "error":
                 label = "오류: " + (t.error.split(".")[0].split(" (")[0] if t.error else "")
             elif t.status == "waiting":
-                import time as _time
-                left = max(0, int((t.retry_at - _time.time()) // 60) + 1)
+                left = max(0, int((t.retry_at - time.time()) // 60) + 1)
                 label = f"구글 제한 · {left}분 후 재시도"
             q.setText(5, label)
             color = {"done": style.OK, "skipped": style.OK, "error": style.ERR, "waiting": style.WARN,
@@ -1079,13 +1243,29 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(QApplication.windowIcon() or self.windowIcon(), self)
         self.tray.setToolTip("DRIVEPULL")
         self.tray.messageClicked.connect(self._bring_front)
-        self.tray.activated.connect(lambda *_: self._bring_front())
+        self.tray.activated.connect(
+            lambda why: self.bring_front() if why != QSystemTrayIcon.Context else None)
+        menu = QMenu(self)
+        menu.addAction("열기", self.bring_front)
+        menu.addAction("감시 링크 지금 확인", self.svc.watcher.check_now)
+        menu.addSeparator()
+        menu.addAction("종료", self._quit_from_tray)
+        self.tray.setContextMenu(menu)
         self.tray.show()
 
-    def _bring_front(self):
-        self.showNormal()
+    def _quit_from_tray(self):
+        self._quitting = True
+        if not self.close():        # 받던 파일 확인 창에서 취소하면 계속 실행
+            self._quitting = False
+
+    def bring_front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
+
+    def _bring_front(self):
+        self.bring_front()
         self._switch_page(1)
 
     def _track_batch(self, tasks):
@@ -1195,6 +1375,15 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 종료
     def closeEvent(self, e):
+        if (self.s.watch_in_tray and not self._quitting and self.tray is not None
+                and self.svc.watcher.active()):
+            e.ignore()
+            self.hide()
+            if not self.s.extra.get("tray_told"):
+                self.s.extra["tray_told"] = True
+                self.s.save()
+                self._tray_message("트레이에서 계속 감시해요", "완전히 끄려면 트레이 아이콘을 우클릭해 종료를 누르세요")
+            return
         mgr = self.svc.manager
         tasks = mgr.snapshot()
         active = [t for t in tasks if t.status in RUNNING]
@@ -1242,6 +1431,8 @@ class MainWindow(QMainWindow):
         mgr.clear_finished()
         mgr.save_queue()
         e.accept()
+        from PySide6.QtWidgets import QApplication
+        QApplication.exit(0)   # quit() 은 창 닫기를 다시 불러서 쓰지 않음
 
     def sizeHint(self):
         return QSize(1120, 760)

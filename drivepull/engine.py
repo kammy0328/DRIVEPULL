@@ -348,6 +348,7 @@ class SegmentedDownload:
         self.skipped = False
         self._prefetch = None   # (구간, 시작 위치, 응답): 첫 요청 응답을 첫 구간에 그대로 사용
         self.manager_wake: Callable[[], None] = lambda: None
+        self.space_check: Callable[[Task], None] = lambda t: None
 
     # ---- 진행률
     def done_bytes(self) -> int:
@@ -357,13 +358,18 @@ class SegmentedDownload:
             return sum(min(s.pos, s.end + 1) - s.start for s in self.segs)
 
     # ---- 상태 파일
+    def _content_id(self) -> Optional[str]:
+        """이어받기 기준 ID. 임시 사본은 원본과 내용이 같으므로 원본 ID 를 써서 받은 부분을 그대로 이어 씀."""
+        s = self.task.source
+        return s.get("copied_from") or s.get("id")
+
     def _load_state(self, size: int) -> bool:
         try:
             with open(fs_path(self.task.state_path), "r", encoding="utf-8") as f:
                 st = json.load(f)
         except (OSError, ValueError):
             return False
-        if st.get("size") != size or st.get("id") != self.task.source.get("id"):
+        if st.get("size") != size or st.get("id") != self._content_id():
             return False
         if not os.path.exists(fs_path(self.task.part_path)):
             return False
@@ -375,7 +381,7 @@ class SegmentedDownload:
     def _save_state(self) -> None:
         with self.lock:
             segs = [[s.start, s.end, min(s.pos, s.end + 1)] for s in self.segs]
-        st = {"id": self.task.source.get("id"), "size": self.size, "segments": segs}
+        st = {"id": self._content_id(), "size": self.size, "segments": segs}
         tmp = self.task.state_path + ".tmp"
         try:
             with open(fs_path(tmp), "w", encoding="utf-8") as f:
@@ -588,7 +594,7 @@ class SegmentedDownload:
         self.size = size
 
         # 같은 파일이 이미 받아져 있으면 건너뛴다
-        if not resumed and os.path.exists(fs_path(t.dest)) \
+        if not resumed and not t.source.get("force") and os.path.exists(fs_path(t.dest)) \
                 and not os.path.exists(fs_path(t.part_path)) \
                 and os.path.getsize(fs_path(t.dest)) == size:
             if first is not None:
@@ -602,6 +608,13 @@ class SegmentedDownload:
                 first.close()
             open(fs_path(t.part_path), "wb").close()
             return self._finish()
+
+        try:
+            self.space_check(t)
+        except DownloadError:
+            if first is not None:
+                first.close()
+            raise
 
         if not resumed:
             self._clear_state()
@@ -791,7 +804,7 @@ class DownloadManager:
             for t in tasks:
                 if t.dest in existing:
                     continue
-                if os.path.exists(fs_path(t.dest)) and t.size is not None \
+                if not t.source.get("force") and os.path.exists(fs_path(t.dest)) and t.size is not None \
                         and os.path.getsize(fs_path(t.dest)) == t.size:
                     t.status = "skipped"
                     t.done_bytes = t.size
@@ -845,6 +858,7 @@ class DownloadManager:
                         if delete_partial and t.status not in ("done", "skipped"):
                             self._delete_partial(t)
                         self.tasks.remove(t)
+                        self._dropped(t)
             self._dirty = True
 
     def cancel(self, uids) -> None:
@@ -859,6 +873,7 @@ class DownloadManager:
                     self._running[uid][1].set()
                 else:
                     self._delete_partial(t)
+                    self._dropped(t)
                     t.status = "canceled"
                     t.done_bytes = 0
                     t.retry_at = 0.0
@@ -877,9 +892,27 @@ class DownloadManager:
             for t in todo:
                 self._delete_partial(t)
                 self.tasks.remove(t)
+                self._dropped(t)
             self._dirty = True
         self.save_queue()
         return len(todo)
+
+    def _dropped(self, t: Task) -> None:
+        """더 받지 않을 작업: 드라이브에 만든 임시 사본 등 뒷정리 (바로 돌아와야 함)."""
+        hook = getattr(self, "_cleanup_hook", None)
+        if hook:
+            try:
+                hook(t)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _space_check(self, t: Task) -> None:
+        """시작하기 전에 공간 확인: 지금 받고 있는 다른 파일이 더 쓸 공간까지 합쳐서 본다."""
+        from .disk import human, shortage
+        with self.lock:
+            others = [x for u in self._running if u != t.uid and (x := self.get(u))]
+        for where, need, free in shortage([t], others):
+            raise DownloadError(f"디스크 공간 부족 ({where} 필요 {human(need)}, 남음 {human(free)})")
 
     def clear_finished(self) -> None:
         with self.lock:
@@ -1022,6 +1055,7 @@ class DownloadManager:
                 dl = SegmentedDownload(t, src, int(self.settings.connections_per_file), stop, set_status,
                                        auto=auto, start=self.learned)
                 dl.manager_wake = self._wake.set
+                dl.space_check = self._space_check
                 holder[0] = dl
                 holder[1] = 0
                 try:
@@ -1050,7 +1084,6 @@ class DownloadManager:
         except BaseException as e:  # noqa: BLE001
             err = e
         finally:
-            cleanup = getattr(self, "_cleanup_hook", None)
             with self.lock:
                 want = self._want.pop(t.uid, None)
                 self._running.pop(t.uid, None)
@@ -1087,11 +1120,15 @@ class DownloadManager:
                     t.status = "paused"
                 self._dirty = True
             self._wake.set()
-            if cleanup and (result or want == "remove"):
-                try:
-                    cleanup(t)
-                except Exception:  # noqa: BLE001
-                    pass
+            if result:
+                hook = getattr(self, "_done_hook", None)
+                if hook:
+                    try:
+                        hook(t)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if result or want in ("remove", "cancel"):
+                self._dropped(t)
 
     def shutdown(self, timeout: float = 10.0) -> None:
         with self.lock:

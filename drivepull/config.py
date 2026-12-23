@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 
 
 def app_dir() -> Path:
@@ -28,6 +28,9 @@ SETTINGS_PATH = app_dir() / "settings.json"
 QUEUE_PATH = app_dir() / "queue.json"
 TOKEN_PATH = app_dir() / "token.json"
 CLIENT_SECRET_PATH = app_dir() / "client_secret.json"
+HISTORY_PATH = app_dir() / "history.json"
+COPIES_PATH = app_dir() / "drive_copies.json"
+WATCH_PATH = app_dir() / "watch.json"
 
 
 @dataclass
@@ -42,6 +45,9 @@ class Settings:
     folder_underscore: bool = True   # 저장할 때 폴더 이름의 띄어쓰기를 _ 로
     keep_awake: bool = True          # 다운로드 중 PC 절전 방지
     notify_done: bool = True         # 다운로드 끝나면 Windows 알림
+    check_updates: bool = True       # 새 버전 알림
+    watch_minutes: int = 10          # 링크 감시 확인 간격(분)
+    watch_in_tray: bool = False      # 감시 중이면 창을 닫아도 트레이에서 계속
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""

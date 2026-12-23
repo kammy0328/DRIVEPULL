@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from .auth import GoogleAuth
-from .config import QUEUE_PATH, Settings
-from .drive import ApiSource, DriveAPI, DriveItem, PublicSource
-from .engine import DownloadError, DownloadManager, Task
+from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
+from .disk import shortage
+from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, list_link
+from .engine import UNFINISHED, DownloadError, DownloadManager, Task
+from .store import CopyRegistry, History
+from .watch import Watcher
 
 
 def underscore(name: str) -> str:
@@ -21,10 +27,16 @@ class Service:
         self.settings = settings
         self.auth = GoogleAuth()
         self.manager = DownloadManager(settings, self._source_for, QUEUE_PATH, self._quota_fallback)
+        self.history = History(HISTORY_PATH)
+        self.copies = CopyRegistry(COPIES_PATH)
+        self._deleting: list[threading.Thread] = []
         self.manager._cleanup_hook = self._cleanup
+        self.manager._done_hook = self.history.record
         self.manager.load_queue()
         # 강제 종료 등으로 정리 못 하고 남은 완료 항목도 시작할 때 정리
         self.manager.clear_finished()
+        self.watcher = Watcher(settings, WATCH_PATH, lambda lk: list_link(self.api(), lk),
+                               self._watch_enqueue, self.history, self.manager)
 
     def api(self) -> DriveAPI:
         return DriveAPI(self.auth, self.settings.api_key)
@@ -50,6 +62,7 @@ class Service:
         fake = Task(name=it.name, dest="", source={"mode": it.mode, "id": it.id, "rk": it.resource_key})
         return self._source_for(fake)
 
+    # ---- 구글 제한 우회용 임시 사본
     def _quota_fallback(self, t: Task, err):
         """할당량 초과 파일을 내 드라이브에 사본으로 만든 뒤 사본을 받는다."""
         if not self.auth.logged_in:
@@ -57,44 +70,105 @@ class Service:
         api = self.api()
         orig = t.source["id"]
         try:
-            meta = api.copy(orig, t.source.get("rk", ""), f"DRIVEPULL_tmp_{t.name}")
+            meta = api.copy(orig, t.source.get("rk", ""), f"{COPY_PREFIX}{t.name}")
         except DownloadError as e:
             raise DownloadError(f"할당량 초과, 사본 생성도 실패: {e}")
-        t.source = {**t.source, "id": meta["id"], "rk": "", "mode": "api", "copied_from": orig}
+        self.copies.add(meta["id"], t.name, self.auth.email)
+        t.source = {**t.source, "id": meta["id"], "rk": "", "mode": "api",
+                    "copied_from": orig, "orig_rk": t.source.get("rk", ""), "orig_mode": t.source.get("mode", "api")}
         if meta.get("md5Checksum"):
             t.md5 = meta["md5Checksum"]
         return ApiSource(api, meta["id"])
 
     def _cleanup(self, t: Task) -> None:
-        if t.source.get("copied_from") and self.auth.logged_in:
-            self.api().delete(t.source["id"])
+        """작업이 끝나거나 취소·삭제되면 사본을 지운다. 삭제는 뒤에서 하고 여기서는 바로 돌아온다."""
+        s = t.source
+        if not s.get("copied_from"):
+            return
+        copy_id = s["id"]
+        # 다시 받기를 누르면 원본부터 시도하도록 되돌림
+        t.source = {k: v for k, v in s.items() if k not in ("copied_from", "orig_rk", "orig_mode")}
+        t.source.update(id=s["copied_from"], rk=s.get("orig_rk", ""), mode=s.get("orig_mode", "api"))
+        t.note = ""
+        th = threading.Thread(target=self._delete_copy, args=(copy_id,), daemon=True)
+        self._deleting.append(th)
+        th.start()
+
+    def _delete_copy(self, fid: str) -> bool:
+        if self.auth.logged_in and self.api().delete(fid):
+            self.copies.discard(fid)
+            return True
+        return False      # 목록에 남아 있어서 다음에 로그인할 때 다시 시도
+
+    def sweep_copies(self) -> int:
+        """로그인 직후: 지우지 못하고 남은 임시 사본 정리. 지금 받는 데 쓰는 사본은 건드리지 않는다."""
+        if not self.auth.logged_in:
+            return 0
+        in_use = {t.source["id"] for t in self.manager.snapshot() if t.source.get("copied_from")}
+        targets = set(self.copies.ids(self.auth.email))
+        try:
+            # 예전 버전이 기록 없이 남긴 사본. 다른 PC 에서 받는 중일 수 있어서 이틀 지난 것만
+            limit = datetime.now(timezone.utc) - timedelta(days=2)
+            for f in self.api().temp_copies():
+                made = datetime.fromisoformat(f["createdTime"].replace("Z", "+00:00"))
+                if made < limit:
+                    targets.add(f["id"])
+        except Exception:  # noqa: BLE001
+            pass
+        return sum(self._delete_copy(fid) for fid in targets - in_use)
 
     # ---- 큐 추가
-    def enqueue(self, root: DriveItem, selected: Iterable[tuple[DriveItem, str]], save_dir: str) -> int:
-        """selected: (파일 항목, 루트 기준 상대 폴더 경로)."""
+    def plan(self, selected: Iterable[tuple[DriveItem, str]], save_dir: str,
+             keep: bool | None = None, use_underscore: bool | None = None) -> list[Task]:
+        """selected: (파일 항목, 루트 기준 상대 폴더 경로). 아직 큐에 넣지는 않는다."""
+        keep = self.settings.keep_folder_structure if keep is None else keep
+        use_underscore = self.settings.folder_underscore if use_underscore is None else use_underscore
         tasks = []
         used: set[str] = set()
         for it, rel_dir in selected:
             if it.is_folder or it.unsupported:
                 continue
-            if self.settings.keep_folder_structure:
-                if self.settings.folder_underscore and rel_dir:
+            if keep:
+                if use_underscore and rel_dir:
                     rel_dir = os.path.join(*[underscore(x) for x in rel_dir.split(os.sep)])
                 dest = os.path.join(save_dir, rel_dir, it.name)
             else:
                 dest = os.path.join(save_dir, it.name)
-                root_, ext = os.path.splitext(dest)
-                n = 1
-                while dest.lower() in used:
-                    dest = f"{root_} ({n}){ext}"
-                    n += 1
+            root_, ext = os.path.splitext(dest)
+            n = 1
+            while dest.lower() in used:       # 같은 폴더에 같은 이름이 둘이면 번호를 붙임
+                dest = f"{root_} ({n}){ext}"
+                n += 1
             used.add(dest.lower())
-            tasks.append(Task(
-                name=it.name, dest=os.path.normpath(dest), size=it.size, md5=it.md5,
-                source={"mode": it.mode, "id": it.id, "rk": it.resource_key, "export": it.export_mime},
-            ))
+            src = {"mode": it.mode, "id": it.id, "rk": it.resource_key, "export": it.export_mime}
+            if it.export_mime:
+                src["mod"] = it.modified
+            if self.history.state(it) == "changed":
+                src["force"] = True           # 크기가 같아도 내용이 바뀐 파일은 건너뛰지 않음
+            tasks.append(Task(name=it.name, dest=os.path.normpath(dest), size=it.size, md5=it.md5, source=src))
+        return tasks
+
+    def shortage(self, tasks: list[Task]):
+        pending = [t for t in self.manager.snapshot() if t.status in UNFINISHED]
+        return shortage(tasks, pending)
+
+    def start(self, tasks: list[Task]) -> int:
         self.manager.add(tasks)
+        for t in tasks:
+            if t.status == "skipped":         # 이미 디스크에 있는 파일도 받은 것으로 기록
+                self.history.record(t)
         return len(tasks)
 
+    def _watch_enqueue(self, selected, save_dir, keep, use_underscore) -> int:
+        return self.start(self.plan(selected, save_dir, keep, use_underscore))
+
     def shutdown(self) -> None:
+        self.watcher.stop()
         self.manager.shutdown()
+
+    def finish(self, timeout: float = 4.0) -> None:
+        """앱이 끝나기 직전: 사본 삭제를 잠깐 기다리고 기록 저장. 못 지운 사본은 다음 실행 때 정리."""
+        end = time.monotonic() + timeout
+        for th in self._deleting:
+            th.join(max(0.0, end - time.monotonic()))
+        self.history.save()
