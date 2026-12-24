@@ -6,16 +6,16 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QToolButton,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QStackedWidget, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..config import APP_NAME, APP_VERSION, Settings
-from ..drive import DriveItem, list_link, parse_links, probe_public_sizes
+from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
 from ..engine import STATUS_LABEL, UNFINISHED
 from ..service import Service
@@ -24,17 +24,19 @@ from . import style
 from .columns import Columns
 from .logo import LogoMark
 from .motion import DropOverlay, TabLine, Toast
-from .grid import ThumbGrid, info_text, sort_value
+from .grid import ThumbGrid, fmt_when, info_text, sort_value
+from .names import InfoDelegate, NameDelegate
 from .settings_dialog import SettingsDialog
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
-from .widgets import (PROGRESS_ROLE, STATUS_ROLE, FadeIn, MenuButton, ProgressDelegate, Spinner, fmt_eta,
+from .widgets import (PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate, Spinner, fmt_eta,
                       fmt_size, fmt_speed, make_icon, natural_key)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
-SORT_KEYS = [("name", "이름"), ("size", "크기"), ("type", "종류"), ("modified", "수정일")]
-SORT_COLS = {"name": 0, "info": 1, "size": 2, "type": 3, "modified": 4}
+SORT_KEYS = [("name", "이름"), ("size", "크기"), ("type", "종류"), ("modified", "수정일"),
+             ("uploaded", "업로드")]
+SORT_COLS = {"name": 0, "info": 1, "size": 2, "type": 3, "modified": 4, "uploaded": 5}
 COL_KEYS = {v: k for k, v in SORT_COLS.items()}
 RUNNING = ("downloading", "starting", "verifying")
 
@@ -122,6 +124,9 @@ class RowActions(QWidget):
                                else "목록에서 삭제 (받던 임시 파일도 삭제)")
 
 
+START = ("드라이브 링크를 붙여넣으세요", "창 아무 곳에서나 Ctrl+V, 또는 링크를 끌어다 놓아도 돼요. 여러 개도 한 번에 돼요.")
+
+
 class Bridge(QObject):
     listed = Signal(object, str, int, list)  # root, error, request id, 링크들
     count = Signal(int, int)                 # 찾은 항목 수, request id
@@ -163,8 +168,8 @@ class MainWindow(QMainWindow):
         self.loader = ThumbLoader(lambda: self.svc.auth.headers())
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.resize(1120, 760)
-        self.setMinimumSize(1000, 560)
+        self.resize(1240, 800)
+        self.setMinimumSize(1160, 640)
         self._build()
         # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
         # (화면이 다 만들어진 뒤에 켜야 함)
@@ -199,74 +204,15 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
-        v = QVBoxLayout(root)
-        v.setContentsMargins(24, 14, 24, 14)
-        v.setSpacing(14)
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        self._build_link_field()
+        h.addWidget(self._build_side())
 
-        # 상단 바
-        top = QHBoxLayout()
-        logo = QLabel("Drivepull")
-        logo.setObjectName("logo")
-        self.mark = LogoMark(20)
-        top.addWidget(self.mark)
-        top.addSpacing(4)
-        top.addWidget(logo)
-        top.addSpacing(26)
-        self.seg_files = QPushButton("파일 선택")
-        self.seg_dl = QPushButton("다운로드")
-        self.seg_watch = QPushButton("링크 감시")
-        self.seg_group = QButtonGroup(self)
-        for i, b in enumerate((self.seg_files, self.seg_dl, self.seg_watch)):
-            b.setObjectName("tab")
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            self.seg_group.addButton(b, i)
-            top.addWidget(b)
-            top.addSpacing(14)
-        self.seg_files.setChecked(True)
-        self.tab_line = TabLine(root, [self.seg_files, self.seg_dl, self.seg_watch])
-        self.seg_group.idClicked.connect(self._switch_page)
-        top.addStretch(1)
-        self.update_btn = QPushButton()
-        self.update_btn.setObjectName("badge")
-        self.update_btn.setCursor(Qt.PointingHandCursor)
-        self.update_btn.clicked.connect(self._show_update)
-        self.update_btn.hide()
-        top.addWidget(self.update_btn)
-        self.login_spin = Spinner(16)
-        top.addWidget(self.login_spin)
-        self.account_btn = QPushButton()
-        self.account_btn.setObjectName("ghost")
-        self.account_btn.setCursor(Qt.PointingHandCursor)
-        self.account_btn.clicked.connect(self._account_clicked)
-        top.addWidget(self.account_btn)
-        gear = QPushButton("설정")
-        gear.setObjectName("ghost")
-        gear.setCursor(Qt.PointingHandCursor)
-        gear.clicked.connect(self._open_settings)
-        top.addWidget(gear)
-        v.addLayout(top)
-
-        # 링크 입력
-        self.link_field = QFrame()
-        self.link_field.setObjectName("linkField")
-        link_row = QHBoxLayout(self.link_field)
-        link_row.setContentsMargins(0, 0, 6, 0)
-        link_row.setSpacing(6)
-        self.link = QLineEdit()
-        self.link.setObjectName("linkInput")
-        self.link.setPlaceholderText("구글 드라이브 링크 붙여넣기 (여러 개도 한 번에)")
-        self.link.setClearButtonEnabled(True)
-        self.link.returnPressed.connect(self._load)
-        self.link.textEdited.connect(self._on_link_edited)
-        link_row.addWidget(self.link, 1)
-        self.load_btn = QPushButton("불러오기")
-        self.load_btn.setObjectName("primary")
-        self.load_btn.setCursor(Qt.PointingHandCursor)
-        self.load_btn.clicked.connect(self._load)
-        link_row.addWidget(self.load_btn)
-        v.addWidget(self.link_field)
-
+        body = QWidget()
+        v = QVBoxLayout(body)
+        v.setContentsMargins(28, 20, 28, 20)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_files_page())
         self.pages.addWidget(self._build_dl_page())
@@ -274,46 +220,139 @@ class MainWindow(QMainWindow):
         self.watch_page.open_link.connect(self._open_watch_link)
         self.pages.addWidget(self.watch_page)
         v.addWidget(self.pages, 1)
-        self.toast = Toast(root)
+        h.addWidget(body, 1)
+        self.toast = Toast(body, bottom=104)
         self.drop = DropOverlay(root)
         self.setAcceptDrops(True)
         QShortcut(QKeySequence.Paste, self, self._paste_link)   # 입력칸 밖에서도 Ctrl+V 로 바로 불러오기
         self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
+    def _build_side(self) -> QWidget:
+        side = QFrame()
+        side.setObjectName("side")
+        side.setFixedWidth(196)
+        v = QVBoxLayout(side)
+        v.setContentsMargins(12, 20, 12, 14)
+        v.setSpacing(2)
+        top = QHBoxLayout()
+        top.setContentsMargins(10, 0, 0, 0)
+        top.setSpacing(10)
+        self.mark = LogoMark(20)
+        logo = QLabel("Drivepull")
+        logo.setObjectName("logo")
+        top.addWidget(self.mark)
+        top.addWidget(logo)
+        top.addStretch(1)
+        v.addLayout(top)
+        v.addSpacing(22)
+        self.seg_files = NavButton("파일 선택", "files")
+        self.seg_dl = NavButton("다운로드", "download")
+        self.seg_watch = NavButton("링크 감시", "watch")
+        self.seg_group = QButtonGroup(self)
+        for i, b in enumerate((self.seg_files, self.seg_dl, self.seg_watch)):
+            b.setCheckable(True)
+            self.seg_group.addButton(b, i)
+            v.addWidget(b)
+        self.seg_files.setChecked(True)
+        self.tab_line = TabLine(side, [self.seg_files, self.seg_dl, self.seg_watch])
+        self.seg_group.idClicked.connect(self._switch_page)
+        v.addStretch(1)
+
+        # 받는 동안 어느 화면에서나 보이는 전체 진행 상태
+        self.side_stat = QWidget()
+        sv = QVBoxLayout(self.side_stat)
+        sv.setContentsMargins(10, 0, 10, 14)
+        sv.setSpacing(8)
+        self.side_lbl = QLabel("")
+        self.side_lbl.setObjectName("muted")
+        self.side_bar = Bar()
+        sv.addWidget(self.side_lbl)
+        sv.addWidget(self.side_bar)
+        self.side_stat.hide()
+        v.addWidget(self.side_stat)
+
+        self.update_btn = QPushButton()
+        self.update_btn.setObjectName("badge")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(self._show_update)
+        self.update_btn.hide()
+        v.addWidget(self.update_btn)
+        v.addSpacing(6)
+        self.account_btn = NavButton("", "user")
+        self.account_btn.clicked.connect(self._account_clicked)
+        self.login_spin = Spinner(16)
+        ab = QHBoxLayout(self.account_btn)
+        ab.setContentsMargins(0, 0, 10, 0)
+        ab.addStretch(1)
+        ab.addWidget(self.login_spin)
+        v.addWidget(self.account_btn)
+        gear = NavButton("설정", "settings")
+        gear.clicked.connect(self._open_settings)
+        v.addWidget(gear)
+        return side
+
+    def _build_link_field(self):
+        """링크 입력칸. 시작 화면에서는 가운데 크게, 목록이 열리면 위쪽으로 옮긴다."""
+        self.link_field = QFrame()
+        self.link_field.setObjectName("linkField")
+        row = QHBoxLayout(self.link_field)
+        row.setContentsMargins(6, 0, 6, 0)
+        row.setSpacing(6)
+        self.link = QLineEdit()
+        self.link.setObjectName("linkInput")
+        self.link.setPlaceholderText("구글 드라이브 링크")
+        self.link.setClearButtonEnabled(True)
+        self.link.returnPressed.connect(self._load)
+        self.link.textEdited.connect(self._on_link_edited)
+        row.addWidget(self.link, 1)
+        self.load_btn = QPushButton("불러오기")
+        self.load_btn.setCursor(Qt.PointingHandCursor)
+        self.load_btn.clicked.connect(self._load)
+        row.addWidget(self.load_btn)
+
+    def _place_link(self, hero: bool):
+        slot = self.hero_slot if hero else self.top_slot
+        if slot.indexOf(self.link_field) >= 0:
+            return
+        focus = self.link.hasFocus()
+        slot.addWidget(self.link_field)
+        self.link_field.show()
+        self.load_btn.setObjectName("primary" if hero else "soft")   # 목록이 열리면 강조는 다운로드 버튼 하나만
+        self.load_btn.style().unpolish(self.load_btn)
+        self.load_btn.style().polish(self.load_btn)
+        if focus:
+            self.link.setFocus()
+
     def _build_files_page(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(10)
+        v.setSpacing(14)
+        self.top_slot = QVBoxLayout()
+        v.addLayout(self.top_slot)
 
         head = QHBoxLayout()
-        self.root_lbl = QLabel("")
-        self.root_lbl.setObjectName("sectionTitle")
-        self.root_lbl.setMinimumWidth(60)
-        head.addWidget(self.root_lbl)
+        head.setSpacing(8)
+        names = QVBoxLayout()
+        names.setSpacing(3)
+        self.root_lbl = ElideLabel("")
+        self.root_lbl.setObjectName("pageTitle")
         self.count_lbl = QLabel("")
         self.count_lbl.setObjectName("muted")
-        head.addWidget(self.count_lbl)
-        head.addStretch(1)
-        vw = QFrame()
-        vw.setObjectName("segWrap")
-        vl = QHBoxLayout(vw)
-        vl.setContentsMargins(3, 3, 3, 3)
-        vl.setSpacing(2)
-        self.view_group = QButtonGroup(self)
-        for i, text in enumerate(("목록", "썸네일")):
-            b = QPushButton(text)
-            b.setObjectName("seg")
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            self.view_group.addButton(b, i)
-            vl.addWidget(b)
-        self.view_group.idClicked.connect(self._set_view)
-        head.addWidget(vw)
+        names.addWidget(self.root_lbl)
+        names.addWidget(self.count_lbl)
+        head.addLayout(names, 1)
+        head.addSpacing(16)
+        self.all_btn = QPushButton("전체 선택")
+        self.all_btn.setObjectName("ghost")
+        self.all_btn.setCursor(Qt.PointingHandCursor)
+        self.all_btn.clicked.connect(lambda: self._check_all(not self._all_on))
+        self._all_on = False
+        head.addWidget(self.all_btn)
         self.sort_combo = QComboBox()
         for k, label in SORT_KEYS:
             self.sort_combo.addItem(f"{label}순", k)
-        self.sort_combo.setFixedWidth(96)
+        self.sort_combo.setFixedWidth(100)
         self.sort_combo.setToolTip("정렬 기준")
         self.sort_dir = QToolButton()
         self.sort_dir.setAutoRaise(True)
@@ -328,35 +367,60 @@ class MainWindow(QMainWindow):
         head.addWidget(self.sort_combo)
         head.addWidget(self.sort_dir)
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText("검색 (예: .mov)")
-        self.filter.setFixedWidth(150)
+        self.filter.setPlaceholderText("검색")
+        self.filter.setToolTip("이름이나 확장자 (예: .mov)")
+        self.filter.setFixedWidth(170)
+        self.filter.addAction(make_icon("search", "#8a8a8a"), QLineEdit.LeadingPosition)
         self.filter.textChanged.connect(self._apply_filter)
         head.addWidget(self.filter)
-        b_all = QPushButton("전체 선택")
-        b_all.clicked.connect(lambda: self._check_all(True))
-        b_none = QPushButton("선택 해제")
-        b_none.clicked.connect(lambda: self._check_all(False))
+        vw = QFrame()
+        vw.setObjectName("segWrap")
+        vw.setFixedHeight(34)
+        vl = QHBoxLayout(vw)
+        vl.setContentsMargins(3, 3, 3, 3)
+        vl.setSpacing(2)
+        self.view_group = QButtonGroup(self)
+        for i, (icon, text) in enumerate((("list", "목록"), ("grid", "썸네일"))):
+            b = QPushButton()
+            b.setIcon(make_icon(icon, "#d8d8d8"))
+            b.setToolTip(text)
+            b.setAccessibleName(text)
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            self.view_group.addButton(b, i)
+            vl.addWidget(b)
+        self.view_group.idClicked.connect(self._set_view)
+        head.addWidget(vw)
         b_watch = QPushButton("감시 등록")
+        b_watch.setIcon(make_icon("watch", "#d8d8d8"))
+        b_watch.setCursor(Qt.PointingHandCursor)
         b_watch.setToolTip("이 링크를 주기적으로 확인해서 새로 올라온 파일만 받기")
         b_watch.clicked.connect(self._add_watch)
-        for b in (b_all, b_none, b_watch):
-            b.setObjectName("ghost")
-            head.addWidget(b)
+        head.addWidget(b_watch)
         v.addLayout(head)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["이름", "정보", "크기", "종류", "수정일"])
+        self.tree.setHeaderLabels(["이름", "정보", "크기", "종류", "수정일", "업로드"])
         self.tree.setUniformRowHeights(True)
         self.tree.setAnimated(True)
         self.tree.setTextElideMode(Qt.ElideMiddle)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.headerItem().setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-        for c in (3, 4):
-            self.tree.headerItem().setTextAlignment(c, Qt.AlignCenter)
         hh = self.tree.header()
         # 열 너비: 드래그 조절, 경계 더블클릭으로 내용 맞춤, 머리글 우클릭 메뉴, 너비 기억
-        self.tree_cols = Columns(self.tree, "files", self.s,
-                                 {0: 420, 1: 190, 2: 100, 3: 80, 4: 100}, fill_col=0)
+        self.tree_cols = Columns(self.tree, "files2", self.s,
+                                 {0: 420, 1: 178, 2: 80, 3: 58, 4: 92, 5: 92}, fill_col=0)
+        self.tree_cols.name_extra = 62        # 이름 앞 썸네일 자리
+        self.names = NameDelegate(self.tree, self.loader)
+        self.tree.setItemDelegateForColumn(0, self.names)
+        self.tree.setItemDelegateForColumn(1, InfoDelegate(self.tree))
+        self.tree.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tree.verticalScrollBar().setSingleStep(22)
+        self._thumb_timer = QTimer(self, singleShot=True, interval=90, timeout=self._request_row_thumbs)
+        self.tree.verticalScrollBar().valueChanged.connect(lambda *_: self._thumb_timer.start())
+        self.tree.expanded.connect(lambda *_: self._thumb_timer.start())
+        self.loader.loaded.connect(lambda *_: self.tree.viewport().update())
         self.tree.itemChanged.connect(lambda *_: self._summary_timer.start())
         hh.setSortIndicatorShown(True)
         hh.setSectionsClickable(True)
@@ -383,64 +447,114 @@ class MainWindow(QMainWindow):
         self.footer = bottom = QFrame()
         bottom.setObjectName("footer")
         bl = QHBoxLayout(bottom)
-        bl.setContentsMargins(0, 12, 0, 0)
-        bl.setSpacing(10)
-        lbl = QLabel("저장 위치")
-        lbl.setObjectName("muted")
-        bl.addWidget(lbl)
-        self.dest_menu = QMenu(self)
-        self.dest_btn = MenuButton(self.dest_menu)
+        bl.setContentsMargins(10, 10, 10, 10)
+        bl.setSpacing(6)
+        self.dest_btn = QPushButton()
         self.dest_btn.setObjectName("dest")
+        self.dest_btn.setIcon(make_icon("folder_line", "#d8d8d8"))
         self.dest_btn.setCursor(Qt.PointingHandCursor)
         self.dest_btn.setMinimumWidth(200)
-        self.dest_menu.aboutToShow.connect(self._fill_dest_menu)
+        self.dest_btn.clicked.connect(self._choose_dest)
         bl.addWidget(self.dest_btn, 1)
-        self._set_dest("")
-        self.keep_struct = QCheckBox("폴더 구조 유지")
+        self.recent_btn = QToolButton()
+        self.recent_btn.setIcon(make_icon("recent"))
+        self.recent_btn.setToolTip("최근에 쓴 폴더")
+        self.recent_btn.setFixedSize(30, 36)
+        self.recent_btn.setCursor(Qt.PointingHandCursor)
+        self.recent_btn.clicked.connect(self._open_recent)
+        bl.addWidget(self.recent_btn)
+        self.opt_btn = QToolButton()
+        self.opt_btn.setIcon(make_icon("settings"))
+        self.opt_btn.setToolTip("저장 옵션")
+        self.opt_btn.setFixedSize(34, 36)
+        self.opt_btn.setCursor(Qt.PointingHandCursor)
+        self.opt_btn.clicked.connect(lambda: self._menu_above(self.opt_menu, self.opt_btn))
+        bl.addWidget(self.opt_btn)
+        self.opt_menu = QMenu(self)
+        self.keep_struct = self.opt_menu.addAction("폴더 구조 유지")
+        self.keep_struct.setCheckable(True)
         self.keep_struct.setChecked(self.s.keep_folder_structure)
         self.keep_struct.toggled.connect(self._keep_struct_changed)
-        self.underscore = QCheckBox("띄어쓰기 → _")
-        self.underscore.setToolTip("저장할 때 폴더 이름의 띄어쓰기를 _ 로 바꿈 (예: 업로드 가능_티저 → 업로드_가능_티저)")
+        self.underscore = self.opt_menu.addAction("폴더 이름의 띄어쓰기를 _ 로 바꾸기")
+        self.underscore.setCheckable(True)
         self.underscore.setChecked(self.s.folder_underscore)
         self.underscore.setEnabled(self.s.keep_folder_structure)
         self.underscore.toggled.connect(self._underscore_changed)
-        bl.addWidget(self.keep_struct)
-        bl.addWidget(self.underscore)
+        self._set_dest("")
+        bl.addSpacing(10)
         self.sel_lbl = QLabel("")
-        self.sel_lbl.setObjectName("muted")
+        self.sel_lbl.setObjectName("strong")
         bl.addWidget(self.sel_lbl)
-        self.start_btn = QPushButton("다운로드 시작")
+        bl.addSpacing(8)
+        self.start_btn = QPushButton("다운로드")
         self.start_btn.setObjectName("primary")
         self.start_btn.setEnabled(False)
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.clicked.connect(self._start_download)
         bl.addWidget(self.start_btn)
         v.addWidget(bottom)
-        self._list_tools = [self.footer, vw, self.sort_combo, self.sort_dir, self.filter, b_all, b_none, b_watch]
+        self._list_tools = [self.footer, self.root_lbl, self.count_lbl, vw, self.filter, self.all_btn, b_watch]
         for x in self._list_tools:       # 목록이 없을 때는 고를 것도 없으니 숨김
             x.hide()
+        self._grid_tools()
+        self._place_link(True)
         return w
+
+    def _grid_tools(self):
+        """목록에서는 머리글을 눌러 정렬하므로 정렬 상자는 썸네일 보기에서만."""
+        on = self.view_stack.currentIndex() == 1
+        self.sort_combo.setVisible(on)
+        self.sort_dir.setVisible(on)
+
+    def _menu_above(self, m: QMenu, w: QWidget):
+        m.ensurePolished()
+        m.popup(w.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+
+    def _open_recent(self):
+        m = QMenu(self)
+        for d in self._recent_dirs():
+            m.addAction(d.replace("&", "&&"), lambda x=d: self._use_dest(x))
+        self._menu_above(m, self.recent_btn)
+
+    def _request_row_thumbs(self):
+        """목록에서 지금 보이는 줄의 썸네일만 받는다."""
+        if self.view_stack.currentIndex() != 0:
+            return
+        out, q = [], self.tree.itemAt(4, 4)
+        bottom = self.tree.viewport().height() + 300
+        while q is not None and self.tree.visualItemRect(q).top() < bottom:
+            it = q.data(0, ITEM_ROLE)
+            if not it.is_folder:
+                out.append(it)
+            q = self.tree.itemBelow(q)
+        self.loader.request(out)
 
     def _build_empty(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
         v.setSpacing(8)
         v.addStretch(4)
-        self.empty_mark = LogoMark(44, "#5a5a5a")
+        self.empty_mark = LogoMark(40, "#e4e4e4")
         v.addWidget(self.empty_mark, 0, Qt.AlignHCenter)
-        v.addSpacing(10)
-        self.empty_title = QLabel("드라이브 링크를 붙여넣으세요")
+        v.addSpacing(16)
+        self.empty_title = QLabel(START[0])
         self.empty_title.setObjectName("emptyTitle")
-        self.empty_sub = QLabel("Ctrl+V로 붙여넣거나 창에 끌어다 놓으면 목록이 바로 열려요")
+        self.empty_sub = QLabel(START[1])
         self.empty_sub.setWordWrap(True)
         self.empty_sub.setAlignment(Qt.AlignCenter)
-        self.empty_sub.setMinimumWidth(520)
+        self.empty_sub.setMinimumWidth(560)
         self._empty_kind = "start"
         self.empty_sub.setObjectName("muted")
         for x in (self.empty_title, self.empty_sub):
             v.addWidget(x, 0, Qt.AlignHCenter)
+        v.addSpacing(18)
+        hero = QWidget()
+        hero.setFixedWidth(600)
+        self.hero_slot = QVBoxLayout(hero)
+        self.hero_slot.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(hero, 0, Qt.AlignHCenter)
         self.clip_btn = QPushButton("복사한 링크 불러오기")
-        self.clip_btn.setObjectName("primary")
+        self.clip_btn.setObjectName("ghost")
         self.clip_btn.setCursor(Qt.PointingHandCursor)
         self.clip_btn.clicked.connect(self._paste_link)
         self.clip_btn.hide()
@@ -460,32 +574,45 @@ class MainWindow(QMainWindow):
             i = self.view_group.checkedId()
             self.view_stack.setCurrentIndex(i)
             self._view_fades[i].play()
+            self._thumb_timer.start()
         else:
             self.empty_title.setText(title)
             self.empty_sub.setText(sub)
             self.view_stack.setCurrentIndex(2)
+        self._grid_tools()
+        self._place_link(not on)
 
     def _build_dl_page(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(10)
+        v.setSpacing(14)
         head = QHBoxLayout()
+        head.setSpacing(8)
+        names = QVBoxLayout()
+        names.setSpacing(3)
         t = QLabel("다운로드")
-        t.setObjectName("sectionTitle")
-        head.addWidget(t)
+        t.setObjectName("pageTitle")
+        names.addWidget(t)
         self.total_lbl = QLabel("")
         self.total_lbl.setObjectName("muted")
-        head.addSpacing(8)
-        head.addWidget(self.total_lbl)
+        names.addWidget(self.total_lbl)
+        head.addLayout(names)
         head.addStretch(1)
-        for text, fn in (("모두 재개", self.svc.manager.resume_all),
+        self.dl_tools = []
+        for text, fn in (("완료 항목 지우기", self.svc.manager.clear_finished),
                          ("모두 일시정지", self.svc.manager.pause_all),
-                         ("완료 항목 지우기", self.svc.manager.clear_finished)):
+                         ("모두 재개", self.svc.manager.resume_all)):
             b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
+            if not self.dl_tools:
+                b.setObjectName("ghost")
             b.clicked.connect(fn)
             head.addWidget(b)
+            self.dl_tools.append(b)
         v.addLayout(head)
+        self.dl_total = Bar()
+        v.addWidget(self.dl_total)
 
         self.dl = QTreeWidget()
         self.dl.setRootIsDecorated(False)
@@ -498,8 +625,8 @@ class MainWindow(QMainWindow):
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
-        self.dl_cols = Columns(self.dl, "downloads", self.s,
-                               {0: 380, 1: 90, 2: 200, 3: 100, 4: 90, 5: 170, 6: 104},
+        self.dl_cols = Columns(self.dl, "downloads2", self.s,
+                               {0: 380, 1: 84, 2: 170, 3: 92, 4: 84, 5: 160, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)
@@ -513,7 +640,7 @@ class MainWindow(QMainWindow):
         self.empty_dl = QLabel("받는 파일이 여기에 나와요\n파일 선택에서 받을 파일을 고르세요")
         self.empty_dl.setObjectName("muted")
         self.empty_dl.setAlignment(Qt.AlignCenter)
-        v.addWidget(self.empty_dl)
+        v.addWidget(self.empty_dl, 1)
         return w
 
     # ================================================================ 공통
@@ -581,9 +708,12 @@ class MainWindow(QMainWindow):
     def _update_account(self):
         a = self.svc.auth
         if a.logged_in:
-            self.account_btn.setText(a.email or "로그인됨")
+            t = a.email or "로그인됨"
+            self.account_btn.setText(self.account_btn.fontMetrics().elidedText(t, Qt.ElideRight, 118))
+            self.account_btn.setToolTip(t)
         else:
             self.account_btn.setText("구글 로그인")
+            self.account_btn.setToolTip("비공개 폴더를 받거나 더 많은 연결로 빠르게 받을 때")
 
     def _account_clicked(self):
         a = self.svc.auth
@@ -593,7 +723,7 @@ class MainWindow(QMainWindow):
             info.setEnabled(False)
             m.addSeparator()
             out = m.addAction("로그아웃")
-            act = m.exec(self.account_btn.mapToGlobal(self.account_btn.rect().bottomLeft()))
+            act = m.exec(self.account_btn.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
             if act == out:
                 a.logout()
                 self._update_account()
@@ -615,7 +745,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "불러오기 실패", str(e))
                 return
         self.account_btn.setEnabled(False)
-        self.account_btn.setText("브라우저에서 로그인하세요")
+        self.account_btn.setText("브라우저에서 로그인")
         self.login_spin.start()
 
         def run():
@@ -681,7 +811,7 @@ class MainWindow(QMainWindow):
         api = self.svc.api()
 
         def run():
-            hint = "  (비공개 폴더라면 오른쪽 위에서 구글 로그인 후 다시 불러오세요)" \
+            hint = "  (비공개 폴더라면 왼쪽 아래에서 구글 로그인 후 다시 불러오세요)" \
                 if not api.usable and not self.svc.auth.logged_in else ""
             base = [0]
             prog = lambda n: self.bridge.count.emit(base[0] + n, req)  # noqa: E731
@@ -707,9 +837,10 @@ class MainWindow(QMainWindow):
                                  children=roots, virtual=True,
                                  mode="api" if all(r.mode == "api" for r in roots) else "public")
             self.bridge.listed.emit(root, (" / ".join(errors) + hint) if errors else "", req, good)
-            if not api.usable and not cancel.is_set():
-                files = [f for f in root.walk_files() if f.size is None]
-                probe_public_sizes(files, lambda it: self.bridge.size_found.emit(it.id, it.size), cancel)
+            files = [f for f in root.walk_files() if needs_details(f)]
+            if files and not cancel.is_set():
+                probe_details(files, self.svc.source_for_item,
+                              lambda it: self.bridge.size_found.emit(it.id, it.size), cancel)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -741,11 +872,14 @@ class MainWindow(QMainWindow):
         self.tree.addTopLevelItem(top)
         top.setExpanded(True)
         self.tree.blockSignals(False)
+        self.names.clear()
+        self.names.dpr = max(2.0, self.devicePixelRatioF())
+        if root.is_folder and root.children:       # 폴더 이름은 위 제목에 있으므로 안쪽부터 보여줌
+            self.tree.setRootIndex(self.tree.indexFromItem(top))
         files = list(root.walk_files())
         self.root_lbl.setText(root.name)
         self._show_list(True)
-        mode = "" if root.mode == "api" else " · 공개 링크 모드"
-        self.count_lbl.setText(f"파일 {len(files):,}개{mode}")
+        self._n_files = len(files)
         self._recalc_folder_sizes()
         self._apply_sort()
         self.grid.set_root(top)
@@ -755,13 +889,9 @@ class MainWindow(QMainWindow):
     def _make_item(self, it: DriveItem, parent: QTreeWidgetItem | None) -> QTreeWidgetItem:
         q = FileItem(parent) if parent is not None else FileItem()
         q.setText(0, it.name)
-        if it.modified:
-            q.setText(4, it.modified[:10])
-            q.setForeground(4, QColor(style.MUTED))
-            q.setTextAlignment(4, Qt.AlignCenter)
+        self._set_dates(q, it)
         q.setData(0, ITEM_ROLE, it)
         q.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-        q.setTextAlignment(3, Qt.AlignCenter)
         if it.is_folder:
             q.setFlags(q.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
             q.setText(3, "폴더")
@@ -792,6 +922,13 @@ class MainWindow(QMainWindow):
                     self._mark_received(q, first=True)
         return q
 
+    @staticmethod
+    def _set_dates(q: QTreeWidgetItem, it: DriveItem):
+        for col, iso in ((4, it.modified), (5, it.uploaded)):
+            q.setText(col, fmt_when(iso))
+            q.setToolTip(col, fmt_when(iso, full=True))
+            q.setForeground(col, QColor(style.MUTED))
+
     def _mark_blocked(self, q: QTreeWidgetItem):
         """소유자가 다운로드를 막은 파일: 표시하고 선택 해제 (받으려 해도 실패하므로)."""
         q.setText(1, "다운로드 막힘")
@@ -806,9 +943,13 @@ class MainWindow(QMainWindow):
         if it.is_folder or it.blocked or it.unsupported:
             return
         old, it.received = it.received, self.svc.history.state(it)
-        if it.received == old and not first:
-            return
         info = info_text(it)
+        if it.received == old and not first:
+            if not old:
+                q.setText(1, info)
+            else:
+                q.setText(1, " · ".join(x for x in ("받음" if old == "received" else "변경됨", info) if x))
+            return
         if it.received:
             rec = self.svc.history.get(it.id) or {}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec.get("at", 0)))
@@ -841,7 +982,8 @@ class MainWindow(QMainWindow):
         for q in self._id_to_items.get(fid, []):
             q.setText(2, fmt_size(size))
             it = q.data(0, ITEM_ROLE)
-            if it is not None and it.blocked and q.text(1) != "다운로드 막힘":
+            self._set_dates(q, it)
+            if it.blocked and q.text(1) != "다운로드 막힘":
                 self._mark_blocked(q)
             self._mark_received(q)
         self.grid.refresh_checks(sizes_changed=True)
@@ -855,6 +997,8 @@ class MainWindow(QMainWindow):
                 return it.size or 0
             total = sum(rec(q.child(i)) for i in range(q.childCount()))
             it._tot = total
+            if q.parent() is None:
+                self.count_lbl.setText(f"파일 {self._n_files:,}개" + (f" · {fmt_size(total)}" if total else ""))
             q.setText(2, fmt_size(total) if total else "-")
             return total
 
@@ -862,10 +1006,11 @@ class MainWindow(QMainWindow):
         for i in range(self.tree.topLevelItemCount()):
             rec(self.tree.topLevelItem(i))
         self.tree.blockSignals(False)
-        if self.s.sort_key == "size" and self.tree.isSortingEnabled():
-            # 공개 링크 모드는 용량이 나중에 채워지므로 다시 정렬
+        if self.tree.sortColumn() in (1, 2, 5) and self.tree.isSortingEnabled():
+            # 용량, 정보, 업로드 시각은 나중에 채워지므로 다시 정렬
             self.tree.sortItems(self.tree.sortColumn(), self.tree.header().sortIndicatorOrder())
-            self.grid.refresh_checks(True)
+            if self.s.sort_key != "name":
+                self.grid._rebuild()
 
     # ================================================================ 선택
     def _iter_file_items(self):
@@ -899,10 +1044,13 @@ class MainWindow(QMainWindow):
         unknown = sum(1 for it, _ in sel if it.size is None)
         if sel:
             extra = f" (+{unknown}개 용량 확인 중)" if unknown and self.root_item and self.root_item.mode == "public" else ""
-            self.sel_lbl.setText(f"{len(sel):,}개 · {fmt_size(total)}{extra}")
+            self.sel_lbl.setText(f"{len(sel):,}개 선택 · {fmt_size(total)}{extra}")
         else:
             self.sel_lbl.setText("선택 없음" if self.root_item else "")
         self.start_btn.setEnabled(bool(sel))
+        can = [q for q, it in self._iter_file_items() if q.flags() & Qt.ItemIsUserCheckable]
+        self._all_on = bool(can) and all(q.checkState(0) == Qt.Checked for q in can)
+        self.all_btn.setText("선택 해제" if self._all_on else "전체 선택")
         self.grid.refresh_checks()
 
     def _check_all(self, on: bool):
@@ -1025,6 +1173,8 @@ class MainWindow(QMainWindow):
         if self.view_stack.currentIndex() not in (i, 2):   # 2 = 안내 화면 (목록 없음)
             self.view_stack.setCurrentIndex(i)
             self._view_fades[i].play()
+            self._grid_tools()
+            (self._thumb_timer if i == 0 else self.grid._vis_timer).start()
 
     def eventFilter(self, obj, ev):
         if obj is self.dest_btn and ev.type() == QEvent.Resize:
@@ -1068,40 +1218,33 @@ class MainWindow(QMainWindow):
             rec(self.tree.topLevelItem(i))
 
     # ================================================================ 다운로드 시작
-    # 저장 위치는 미리 고르지 않는다. 최근 폴더는 메뉴에서 한 번에 고를 수 있게만 보여준다.
+    # 저장 위치는 미리 고르지 않는다. 버튼을 누르면 바로 폴더 선택 창, 최근 폴더는 옆 화살표.
     def _set_dest(self, path: str):
         self.save_dir = path
         self.dest_btn.setProperty("empty", not path)
         self.dest_btn.style().unpolish(self.dest_btn)
         self.dest_btn.style().polish(self.dest_btn)
         self.dest_btn.setToolTip(path)
+        self.recent_btn.setVisible(bool(self._recent_dirs()))
         self._elide_dest()
 
     def _elide_dest(self):
         fm = self.dest_btn.fontMetrics()
-        self.dest_btn.setText(fm.elidedText(self.save_dir, Qt.ElideMiddle, max(60, self.dest_btn.width() - 50))
+        self.dest_btn.setText(fm.elidedText(self.save_dir, Qt.ElideMiddle, max(60, self.dest_btn.width() - 56))
                               .replace("&", "&&") if self.save_dir else "저장 위치 선택")
 
-    def _fill_dest_menu(self):
-        self.dest_menu.clear()
-        self.dest_menu.addAction("폴더 선택…", self._choose_dest)
-        recent = [d for d in self.s.extra.get("recent_dirs", []) if os.path.isdir(d)]
-        if recent:
-            self.dest_menu.addSeparator()
-            t = self.dest_menu.addAction("최근 폴더")
-            t.setEnabled(False)
-            for d in recent:
-                self.dest_menu.addAction(d.replace("&", "&&"), lambda x=d: self._use_dest(x))
+    def _recent_dirs(self) -> list:
+        return [d for d in self.s.extra.get("recent_dirs", []) if os.path.isdir(d)]
 
     def _use_dest(self, d: str):
         d = os.path.normpath(d)
-        self._set_dest(d)
         self.s.last_save_dir = d
         old = self.s.extra.get("recent_dirs", [])
         self.s.extra["recent_dirs"] = ([d] + [x for x in old if x != d])[:6]
+        self._set_dest(d)
         self.s.save()
 
-    def _choose_dest(self) -> bool:
+    def _choose_dest(self, *_) -> bool:
         d = QFileDialog.getExistingDirectory(self, "저장 위치 선택", self.s.last_save_dir)
         if d:
             self._use_dest(d)
@@ -1218,7 +1361,7 @@ class MainWindow(QMainWindow):
             self.s.extra["update_seen"] = ver
             self.s.save()
             self._tray_message(f"Drivepull {ver} 준비됨" if u.state == "ready" else f"Drivepull {ver}이 나왔어요",
-                               "앱 오른쪽 위에서 업데이트할 수 있어요")
+                               "앱 왼쪽 아래에서 업데이트할 수 있어요")
 
     def _show_update(self):
         u = self.updater
@@ -1333,7 +1476,7 @@ class MainWindow(QMainWindow):
             elif t.status in ("done", "skipped"):
                 done += 1
         n_open = active + queued
-        self.seg_dl.setText(f"다운로드 · {n_open}" if n_open else "다운로드")
+        self.seg_dl.set_count(n_open)
         spd = self.svc.manager.total_speed()
         self.dl_bar.wake()
         self.mark.set_active(active > 0)
@@ -1352,7 +1495,19 @@ class MainWindow(QMainWindow):
             parts.append(f"대기 {queued}")
         if done:
             parts.append(f"완료 {done}")
-        self.total_lbl.setText(" · ".join(parts))
+        self.total_lbl.setText(" · ".join(parts) or "받는 파일이 없어요")
+        # 전체 진행률: 남은 파일이 있을 때 이번 목록 전체 기준
+        size = sum(t.size or 0 for t in tasks if t.status != "canceled")
+        got = sum((t.size or 0) if t.status in ("done", "skipped", "verifying") else t.done_bytes
+                  for t in tasks if t.status != "canceled")
+        frac = got / size if size else 0.0
+        self.dl_total.setVisible(bool(tasks))
+        self.dl_total.set_value(frac)
+        self.side_stat.setVisible(active > 0)
+        self.side_bar.set_value(frac)
+        self.side_lbl.setText(f"{frac * 100:.0f}%" + (f" · {fmt_speed(spd)}" if spd > 1 else ""))
+        for b in self.dl_tools:
+            b.setVisible(bool(tasks))
         self.empty_dl.setVisible(not tasks)
         self.dl.setVisible(bool(tasks))
 
@@ -1586,4 +1741,4 @@ class MainWindow(QMainWindow):
         QApplication.exit(0)   # quit() 은 창 닫기를 다시 불러서 쓰지 않음
 
     def sizeHint(self):
-        return QSize(1120, 760)
+        return QSize(1240, 800)

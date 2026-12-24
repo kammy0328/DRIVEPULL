@@ -30,7 +30,7 @@ def ms(n: int) -> int:
 
 
 class TabLine(QWidget):
-    """선택한 탭 아래로 미끄러져 움직이는 밑줄."""
+    """선택한 메뉴 뒤로 미끄러져 움직이는 바탕."""
 
     def __init__(self, parent: QWidget, buttons: list):
         super().__init__(parent)
@@ -44,8 +44,7 @@ class TabLine(QWidget):
         self.show()
 
     def _target(self) -> QRect:
-        p = self.current.mapTo(self.parentWidget(), QPoint(0, self.current.height()))
-        return QRect(p.x() + 2, p.y() - 2, self.current.width() - 4, 2)
+        return QRect(self.current.mapTo(self.parentWidget(), QPoint(0, 0)), self.current.size())
 
     def move_to(self, b):
         if b is self.current:
@@ -71,14 +70,14 @@ class TabLine(QWidget):
             self.anim.setEndValue(self._target())
         else:
             self.setGeometry(self._target())
-        self.raise_()
+        self.lower()
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(style.ACCENT))
-        p.drawRoundedRect(self.rect(), 1, 1)
+        p.setBrush(QColor(style.PANEL2))
+        p.drawRoundedRect(self.rect(), 8, 8)
 
 
 class Toast(QFrame):

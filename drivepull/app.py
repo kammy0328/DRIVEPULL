@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import QByteArray, QObject, Signal
+from PySide6.QtCore import QByteArray, QObject, Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -14,7 +14,7 @@ from .config import APP_NAME, Settings, app_dir
 from .service import Service
 from .single import SingleInstance
 from .ui.main_window import MainWindow
-from .ui.style import FONTS, build_qss, write_icons
+from .ui.style import FONTS, SIDE, build_qss, write_icons
 
 
 def resource(name: str) -> str:
@@ -58,6 +58,22 @@ def selftest_player(path: str) -> int:
     return result[0]
 
 
+def dark_title(win) -> None:
+    """창 제목줄을 왼쪽 메뉴와 같은 색으로 (Windows 11, 이전 버전은 어두운 제목줄)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.c_void_p(int(win.winId()))
+        rgb = SIDE.lstrip("#")
+        color = int(rgb[4:6] + rgb[2:4] + rgb[0:2], 16)      # COLORREF 는 BGR
+        for attr, val in ((20, 1), (35, color)):             # 어두운 제목줄, 제목줄 색
+            v = ctypes.c_int(val)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-player":
         return selftest_player(sys.argv[2])
@@ -72,6 +88,10 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
+    try:
+        app.styleHints().setColorScheme(Qt.ColorScheme.Dark)     # 안내 창의 제목줄도 어둡게
+    except AttributeError:
+        pass
     font = QFont(FONTS)
     font.setPixelSize(13)
     app.setFont(font)
@@ -96,6 +116,7 @@ def main() -> int:
             pass
     single.activated.connect(win.bring_front)
     win.show()
+    dark_title(win)
 
     # 저장된 로그인 토큰은 백그라운드에서 확인 (오프라인이어도 창이 바로 뜨게)
     sig = _AuthLoaded()

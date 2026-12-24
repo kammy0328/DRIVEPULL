@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
@@ -58,6 +59,23 @@ def info_text(it) -> str:
     return " · ".join(parts)
 
 
+def fmt_when(iso: str, full: bool = False) -> str:
+    """드라이브 시각(UTC)을 이 PC 시간으로. 날짜만 있으면 날짜만."""
+    if not iso:
+        return ""
+    try:
+        if len(iso) == 10:
+            d, clock = datetime.strptime(iso, "%Y-%m-%d"), ""
+        else:
+            d = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+            clock = d.strftime(" %H:%M")
+    except ValueError:
+        return ""
+    if full:
+        return d.strftime("%Y-%m-%d") + clock
+    return d.strftime("%m-%d") + clock if d.year == datetime.now().year else d.strftime("%Y-%m-%d")
+
+
 def sort_value(it, key: str):
     """정렬 기준값. 폴더 크기는 _recalc_folder_sizes 가 계산해 둔 _tot 사용."""
     if key == "size":
@@ -66,6 +84,8 @@ def sort_value(it, key: str):
         return ("" if it.is_folder else os.path.splitext(it.name)[1].lower(), natural_key(it.name))
     if key == "modified":
         return it.modified or ""
+    if key == "uploaded":
+        return it.uploaded or ""
     if key == "info":
         return (it.duration_ms, it.width * it.height)
     return natural_key(it.name)
@@ -327,6 +347,7 @@ class ThumbGrid(QWidget):
         zl = QLabel("크기")
         zl.setObjectName("muted")
         bar.addWidget(zl)
+        bar.addSpacing(8)
         self.zoom = QSlider(Qt.Horizontal)
         self.zoom.setRange(140, 400)
         self.zoom.setValue(self.card_w)
@@ -495,6 +516,8 @@ class ThumbGrid(QWidget):
             chain.append(q)
             q = q.parent()
         chain.reverse()
+        if len(chain) == 1:         # 맨 위 폴더 이름은 화면 제목에 이미 있음
+            return
         for i, q in enumerate(chain):
             if i:
                 sep = QLabel("›")

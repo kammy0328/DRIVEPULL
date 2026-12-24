@@ -146,7 +146,7 @@ def _pump(app, sec, probe):
 
 
 def test_motion_is_gradual_and_settles(win, monkeypatch):
-    """탭 밑줄·진행 막대가 중간 값을 거쳐 움직이고, 끝나면 타이머가 멈춰서 CPU 를 쓰지 않아야 함."""
+    """메뉴 선택 표시·진행 막대가 중간 값을 거쳐 움직이고, 끝나면 타이머가 멈춰서 CPU 를 쓰지 않아야 함."""
     from PySide6.QtWidgets import QApplication
 
     from drivepull.engine import Task
@@ -154,8 +154,8 @@ def test_motion_is_gradual_and_settles(win, monkeypatch):
     monkeypatch.setattr(motion, "enabled", lambda: True)
     app = QApplication.instance()
     _pump(app, 0.1, lambda: 0)
-    xs = _pump(app, 0.5, lambda: win.tab_line.x()) if win._switch_page(1) is None else []
-    assert len(set(xs)) > 4 and xs[-1] == win.tab_line._target().x()
+    xs = _pump(app, 0.5, lambda: win.tab_line.y()) if win._switch_page(1) is None else []
+    assert len(set(xs)) > 4 and xs[-1] == win.tab_line._target().y()
     t = Task(name="a", dest="a", source={"id": "a"}, size=100, status="downloading")
     win.svc.manager.tasks.append(t)
     win._refresh_downloads()
@@ -183,3 +183,26 @@ def test_motion_off_changes_at_once(win, monkeypatch):
     assert not win.mark._timer.isActive()
     win._toast("알림")
     assert win.toast.text() == "알림"
+
+
+def test_dest_button_opens_folder_dialog_directly(win, tmp_path, monkeypatch):
+    import drivepull.ui.main_window as M
+    asked = []
+    monkeypatch.setattr(M.QFileDialog, "getExistingDirectory", lambda *a: asked.append(1) or str(tmp_path))
+    _load(win)
+    win.dest_btn.click()
+    assert asked == [1] and win.save_dir == os.path.normpath(str(tmp_path))
+    assert not win.recent_btn.isHidden()
+
+
+def test_details_fill_in_later(win):
+    """공개 링크는 목록이 먼저 뜨고 날짜·해상도가 나중에 채워짐."""
+    from PySide6.QtCore import Qt
+    _load(win)
+    q, it = next(win._iter_file_items())
+    assert q.text(1) == q.text(5) == ""
+    it.modified, it.uploaded = "2025-11-03", "2025-11-13T06:48:43Z"
+    it.width, it.height, it.duration_ms = 3840, 2160, 15509
+    win._on_size(it.id, it.size)
+    assert q.text(1) == "3840×2160 · 0:15" and q.text(4) == "2025-11-03" and q.text(5).startswith("2025-11-1")
+    assert q.checkState(0) == Qt.Checked and win.all_btn.text() == "선택 해제"

@@ -1,7 +1,8 @@
 """색·모양. 색보정 작업 화면 옆에 두는 앱이라 UI 는 완전 무채색(R=G=B)이고,
 색은 상태(완료·대기·오류)에만 쓴다."""
-BG = "#161616"
-PANEL = "#1c1c1c"
+SIDE = "#101010"        # 왼쪽 메뉴, 창 제목줄
+BG = "#171717"
+PANEL = "#1e1e1e"
 PANEL2 = "#262626"
 HOVER = "#2e2e2e"
 SELECT = "#333333"
@@ -41,15 +42,27 @@ QToolTip {{ background: {PANEL2}; border: 1px solid {LINE}; padding: 6px 8px; }}
 #muted, QLabel[muted="true"] {{ color: {MUTED}; }}
 #sectionTitle {{ font-size: 16px; font-weight: 700; }}
 #badge {{ color: {ON_ACCENT}; background: {ACCENT}; border-radius: 8px; padding: 7px 12px; font-weight: 700; }}
-#emptyTitle {{ font-size: 18px; font-weight: 700; }}
+#emptyTitle {{ font-size: 22px; font-weight: 700; }}
 #toast {{ background: #303030; border: 1px solid {LINE}; border-radius: 10px; }}
 #toast[error="true"] {{ background: #3a2523; border-color: {ERR}; }}
-QPushButton#dest {{ text-align: left; background: {PANEL2}; padding: 8px 30px 8px 12px; }}
-QPushButton#dest:hover {{ background: {HOVER}; }}
-QPushButton#dest[empty="true"] {{ background: transparent; border: 1px dashed {LINE}; color: {TEXT}; }}
-QPushButton#dest[empty="true"]:hover {{ border-color: {MUTED}; background: {PANEL}; }}
+#strong {{ font-weight: 700; }}
+#side {{ background: {SIDE}; }}
+#pageTitle {{ font-size: 20px; font-weight: 700; }}
+QPushButton#nav {{
+    background: transparent; border: none; border-radius: 8px; text-align: left;
+    padding: 9px 10px; color: {MUTED};
+}}
+QPushButton#nav:hover {{ color: {TEXT}; }}
+QPushButton#nav:checked {{ color: {TEXT}; font-weight: 700; }}
+QPushButton#nav:focus {{ border: none; }}
+QPushButton#soft {{ background: #333333; padding: 6px 13px; }}
+QPushButton#soft:hover {{ background: #3d3d3d; }}
+QPushButton#dest {{ text-align: left; background: {PANEL2}; padding: 9px 12px; }}
+QPushButton#dest:hover {{ background: #303030; }}
+QPushButton#dest[empty="true"] {{ background: transparent; border: 1px solid {LINE}; }}
+QPushButton#dest[empty="true"]:hover {{ border-color: {MUTED}; background: {PANEL2}; }}
 #groupTitle {{ color: {MUTED}; font-size: 12px; }}
-#footer {{ border-top: 1px solid {BORDER}; }}
+#footer {{ background: {PANEL}; border: 1px solid #292929; border-radius: 12px; }}
 
 QLineEdit {{
     background: {PANEL2}; border: 1px solid transparent; border-radius: 8px;
@@ -77,22 +90,15 @@ QPushButton#primary:pressed {{ background: #d4d4d4; }}
 QPushButton#primary:disabled {{ background: {PANEL2}; color: {FAINT}; }}
 QPushButton#ghost {{ background: transparent; color: {MUTED}; padding: 7px 9px; }}
 QPushButton#ghost:hover {{ color: {TEXT}; background: {PANEL2}; }}
-QPushButton#tab {{
-    background: transparent; border: none; border-radius: 0;
-    padding: 7px 4px 9px 4px; color: {MUTED}; font-size: 14px;
-}}
-QPushButton#tab:hover {{ color: {TEXT}; }}
-QPushButton#tab:checked {{ color: {TEXT}; }}
-QPushButton#seg {{ background: transparent; border: none; border-radius: 6px; padding: 5px 11px; color: {MUTED}; }}
+QPushButton#seg {{ background: transparent; border: none; border-radius: 6px; padding: 4px 9px; color: {MUTED}; }}
 QPushButton#seg:hover {{ color: {TEXT}; }}
 QPushButton#seg:checked {{ background: #3a3a3a; color: {TEXT}; }}
 #segWrap {{ background: {PANEL2}; border: none; border-radius: 8px; }}
 
 QTreeWidget {{
-    background: {BG}; border: none; border-top: 1px solid {BORDER};
-    outline: none;
+    background: {BG}; border: none; outline: none;
 }}
-QTreeWidget::item {{ height: 34px; border: none; padding: 0 5px; }}
+QTreeWidget::item {{ height: 43px; border: none; padding: 0 5px; }}
 QTreeWidget::item:hover {{ background: {PANEL}; }}
 QTreeWidget::item:selected {{ background: {SELECT}; color: {TEXT}; }}
 QTreeView::branch {{ background: transparent; }}
@@ -100,8 +106,8 @@ QTreeView::branch:has-children:closed {{ image: url("{right_svg}"); }}
 QTreeView::branch:has-children:open {{ image: url("{down_svg}"); }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{
-    background: {BG}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER};
-    padding: 8px 6px; font-size: 12px; font-weight: 400;
+    background: {BG}; color: {MUTED}; border: none; border-bottom: 1px solid #262626;
+    padding: 8px 6px 10px 6px; font-size: 12px; font-weight: 400;
 }}
 QHeaderView::section:hover {{ color: {TEXT}; }}
 QTreeView::indicator, QCheckBox::indicator {{ {box} }}
@@ -142,6 +148,8 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
 QMenu {{ background: {PANEL2}; border: 1px solid {LINE}; border-radius: 8px; padding: 4px; }}
 QMenu::item {{ padding: 7px 18px; border-radius: 6px; }}
+QMenu::indicator {{ {box} margin-left: 8px; }}
+QMenu::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{check_svg}"); }}
 QMenu::item:selected {{ background: #3a3a3a; }}
 QMenu::item:disabled {{ color: {MUTED}; }}
 QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}

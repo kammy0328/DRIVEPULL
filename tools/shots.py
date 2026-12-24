@@ -2,11 +2,12 @@
 import os
 import sys
 import tempfile
+import time
 
 tmp = tempfile.mkdtemp()
 os.environ["APPDATA"] = os.environ["XDG_CONFIG_HOME"] = tmp
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from PySide6.QtGui import QFont, QFontInfo  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QFontInfo, QImage, QLinearGradient, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from drivepull.config import Settings, app_dir  # noqa: E402
@@ -32,20 +33,32 @@ s.check_updates = False
 svc = Service(s)
 svc.manager._quit.set()
 names = ["A001_C001_1106.mov", "A001_C002_1106.mov", "퍼포먼스_최종 확인본.mov", "업로드 가능_티저_15s.mp4", "비하인드_스틸.zip"]
-files = [DriveItem(id=f"f{i}", name=n, size=(i + 3) * G, width=3840, height=2160, duration_ms=95000 + i * 7000)
+files = [DriveItem(id=f"f{i}", name=n, size=(i + 3) * G, width=3840, height=2160, duration_ms=95000 + i * 7000,
+                   modified=f"2026-11-0{i + 1}", uploaded=f"2026-11-13T06:4{i}:12Z")
          for i, n in enumerate(names)]
+files[4].width = files[4].height = files[4].duration_ms = 0
 root = DriveItem(id="r", name="1113_전곡_스탭 전달용", is_folder=True, children=[
-    DriveItem(id="d", name="업로드 가능_티저", is_folder=True, children=files[3:]), *files[:3]])
+    DriveItem(id="d", name="업로드 가능_티저", is_folder=True, modified="2026-11-12", children=files[3:]), *files[:3]])
 for f in files[:2]:
     svc.history.record(Task(name=f.name, dest=f.name, source={"id": f.id}, size=f.size))
 svc.history.data["f1"]["size"] = 1
 w = MainWindow(svc, s)
-w.resize(1180, 640)
+w.resize(1240, 720)
+for i, f in enumerate(files[:4]):          # 예시 썸네일 (무늬만)
+    im = QImage(480, 270 if i != 3 else 853, QImage.Format_RGB32)
+    p = QPainter(im)
+    g = QLinearGradient(0, 0, im.width(), im.height())
+    g.setColorAt(0, QColor.fromHsv(200 + i * 40, 90, 170))
+    g.setColorAt(1, QColor.fromHsv(20 + i * 30, 120, 60))
+    p.fillRect(im.rect(), g)
+    p.end()
+    w.loader.mem[f.id] = im
 w.show()
 
 
 def shot(name, x=w):
-    for _ in range(30):
+    end = time.time() + 0.8           # 움직임이 끝난 뒤의 화면
+    while time.time() < end:
         app.processEvents()
     for f in w._fades + w._view_fades:
         f.anim.stop()
@@ -67,6 +80,9 @@ w.updater.state = "ready"
 w._on_update_state()
 shot("2b_list_dest")
 w.toast.hide()
+w._set_view(1)
+shot("2c_grid")
+w._set_view(0)
 for i, (st, done) in enumerate((("downloading", .4), ("paused", .3), ("done", 1), ("error", .2), ("queued", 0))):
     t = Task(name=names[i], dest=names[i], source={"id": str(i)}, size=9 * G)
     t.status, t.done_bytes = st, int(9 * G * done)
