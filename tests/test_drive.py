@@ -18,7 +18,7 @@ def test_safe():
 def test_entry_regex():
     h = ('<div class="flip-entry" id="entry-1abcdefghijk" tabindex="0"><div class="flip-entry-info">'
          '<a href="https://drive.google.com/drive/folders/1abcdefghijk" target="_blank"><div class="flip-entry-title">Day&#39;1</div>')
-    assert _ENTRY.findall(h) == [("1abcdefghijk", "https://drive.google.com/drive/folders/1abcdefghijk", "Day&#39;1")]
+    assert _ENTRY.findall(h) == [("1abcdefghijk", "https://drive.google.com/drive/folders/1abcdefghijk", "Day&#39;1", "")]
 
 
 def test_mac_hangul_nfd_to_nfc():

@@ -74,7 +74,7 @@ class Columns(QObject):
             return
         hh = self.view.header()
         others = sum(hh.sectionSize(c) for c in range(self.view.columnCount()) if c != self.fill_col)
-        w = max(200, self.view.viewport().width() - others - 2)
+        w = max(170, self.view.viewport().width() - others - 2)
         self._with_prog(lambda: self.view.setColumnWidth(self.fill_col, w))
 
     def fit(self, col: int):
@@ -102,6 +102,7 @@ class Columns(QObject):
                 while p is not None:
                     depth += 1
                     p = p.parent()
+                w += getattr(self, "name_extra", 0)
                 w += v.indentation() * (depth + (1 if v.rootIsDecorated() else 0))
                 if q.flags() & Qt.ItemIsUserCheckable:
                     w += check_w

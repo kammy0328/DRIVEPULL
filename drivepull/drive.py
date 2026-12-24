@@ -8,11 +8,14 @@ import unicodedata
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date
+from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
+from . import media
 from .engine import DownloadError, ProbeResult, QuotaExceeded, TransientError, make_session
 
 API = "https://www.googleapis.com/drive/v3"
@@ -23,7 +26,7 @@ TIMEOUT = (15, 60)
 COPY_PREFIX = "DRIVEPULL_tmp_"
 COPY_DESC = "DRIVEPULL 임시 사본"
 NOT_FOUND_MSG = "파일을 찾을 수 없거나 접근 권한이 없습니다"
-FIELDS = ("id,name,mimeType,size,md5Checksum,resourceKey,shortcutDetails,thumbnailLink,modifiedTime,"
+FIELDS = ("id,name,mimeType,size,md5Checksum,resourceKey,shortcutDetails,thumbnailLink,modifiedTime,createdTime,"
           "capabilities(canDownload),"
           "videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height)")
 
@@ -107,7 +110,8 @@ class DriveItem:
     width: int = 0
     height: int = 0
     duration_ms: int = 0
-    modified: str = ""   # ISO 시각 (API 모드만)
+    modified: str = ""   # 수정일. ISO 시각(API) 또는 날짜만(공개 링크)
+    uploaded: str = ""   # 드라이브에 올라온 시각 (ISO)
     blocked: bool = False   # 소유자가 보기 전용으로 다운로드를 막아둔 파일
     received: str = ""      # "" | "received"(받음) | "changed"(받은 뒤 바뀜)
     virtual: bool = False   # 링크 여러 개를 묶은 가상 폴더 (저장 경로에 이름을 넣지 않음)
@@ -337,6 +341,7 @@ def _item_from_meta(m: dict) -> DriveItem:
         # 기본 220px 썸네일 주소의 크기 부분만 바꿔서 큰 이미지로 받는다
         it.thumb_url = re.sub(r"=s\d+$", "=s640", m["thumbnailLink"])
     it.modified = m.get("modifiedTime", "")
+    it.uploaded = m.get("createdTime", "")
     if (m.get("capabilities") or {}).get("canDownload") is False:
         it.blocked = True
     md = m.get("videoMediaMetadata") or m.get("imageMediaMetadata") or {}
@@ -411,10 +416,34 @@ def _resolve_shortcut(api: DriveAPI, it: DriveItem, meta: dict) -> Optional[Driv
 # ---------------------------------------------------------------- 목록 (로그인 없이 공개 링크)
 _ENTRY = re.compile(
     r'<div class="flip-entry" id="entry-([A-Za-z0-9_-]+)".*?<a href="([^"]+)".*?'
-    r'<div class="flip-entry-title">(.*?)</div>', re.S)
+    r'<div class="flip-entry-title">(.*?)</div>'
+    r'(?:</a></div><div class="flip-entry-last-modified"><div>(.*?)</div>)?', re.S)
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 
 
-def _public_folder(sess: requests.Session, fid: str, rk: str) -> tuple[str, list[tuple[str, str, str, bool]]]:
+def page_date(text: str, today: date | None = None) -> str:
+    """공개 폴더 페이지의 수정일 → 'YYYY-MM-DD'. 'Nov 3'(올해), '11/3/25'(지난해), '3:45 PM'(오늘)."""
+    today = today or date.today()
+    text = html.unescape(text or "").strip()
+    try:
+        if m := re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", text):
+            y = int(m[3])
+            return date(y + 2000 if y < 100 else y, int(m[1]), int(m[2])).isoformat()
+        if m := re.fullmatch(r"([A-Za-z]{3})[a-z]* (\d{1,2})(?:, (\d{4}))?", text):
+            mon = _MONTHS.index(m[1].lower()) + 1
+            y = int(m[3]) if m[3] else today.year
+            d = date(y, mon, int(m[2]))
+            if not m[3] and (d - today).days > 1:
+                d = date(y - 1, mon, int(m[2]))
+            return d.isoformat()
+        if re.fullmatch(r"\d{1,2}:\d{2}\s*[AaPp][Mm]", text):
+            return today.isoformat()
+    except ValueError:
+        pass
+    return ""
+
+
+def _public_folder(sess: requests.Session, fid: str, rk: str) -> tuple[str, list[tuple[str, str, str, bool, str]]]:
     params = {"id": fid}
     if rk:
         params["resourcekey"] = rk
@@ -426,10 +455,11 @@ def _public_folder(sess: requests.Session, fid: str, rk: str) -> tuple[str, list
     m = re.search(r"<title>(.*?)</title>", r.text, re.S)
     title = html.unescape(m.group(1)).strip() if m else fid
     entries = []
-    for eid, href, name in _ENTRY.findall(r.text):
+    for eid, href, name, when in _ENTRY.findall(r.text):
         href = html.unescape(href)
         crk = (parse_qs(urlparse(href).query).get("resourcekey") or [""])[0]
-        entries.append((eid, html.unescape(re.sub("<[^>]+>", "", name)).strip(), crk, "/folders/" in href))
+        entries.append((eid, html.unescape(re.sub("<[^>]+>", "", name)).strip(), crk, "/folders/" in href,
+                        page_date(when)))
     return title, entries
 
 
@@ -455,9 +485,9 @@ def list_public(link: DriveLink, progress: Callable[[int], None] | None = None,
         if cancel is not None and cancel.is_set():
             break
         folder, ents = stack.pop()
-        for eid, name, crk, is_dir in ents:
+        for eid, name, crk, is_dir, when in ents:
             it = DriveItem(id=eid, name=safe_name(name), is_folder=is_dir, mode="public", resource_key=crk,
-                           thumb_url="" if is_dir else public_thumb(eid, crk))
+                           thumb_url="" if is_dir else public_thumb(eid, crk), modified=when)
             folder.children.append(it)
             if is_dir:
                 _, sub = _public_folder(sess, eid, crk)
@@ -483,6 +513,86 @@ def probe_public_sizes(items: list[DriveItem], on_item: Callable[[DriveItem], No
             it.blocked = True
         except Exception:  # noqa: BLE001
             return
+        on_item(it)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(one, items))
+
+
+def _http_time(v: str) -> str:
+    try:
+        return parsedate_to_datetime(v).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _read(r: requests.Response, n: int) -> bytes:
+    """구간 요청을 무시하고 파일 전체를 보내는 경우에도 n 바이트까지만 읽는다."""
+    buf = b""
+    for c in r.iter_content(64 << 10):
+        buf += c
+        if len(buf) >= n:
+            break
+    return buf[:n]
+
+
+def needs_details(it: DriveItem) -> bool:
+    """목록만으로는 빈 칸이 남는 파일. API 는 구글이 아직 처리하지 못한 영상의 해상도가 비어 있다."""
+    if it.is_folder or it.unsupported or it.export_mime or it.blocked:
+        return False
+    if it.mode == "public":
+        return it.size is None or not it.uploaded
+    return not it.width and bool(it.size) and media.readable(it.name)
+
+
+def probe_details(items: list[DriveItem], source_for: Callable[[DriveItem], object],
+                  on_item: Callable[[DriveItem], None], cancel: threading.Event | None = None) -> None:
+    """파일마다 앞부분만 읽어 크기, 업로드 시각, 해상도, 길이를 채운다."""
+    slow = threading.Event()       # 구글이 요청을 제한하기 시작하면 크기만 확인 (다운로드까지 막히지 않게)
+
+    def one(it: DriveItem) -> None:
+        if cancel is not None and cancel.is_set():
+            return
+        want = media.readable(it.name) and not slow.is_set()
+        if it.mode != "public" and not want:
+            return
+        sess = make_session()
+        try:
+            src = source_for(it)
+
+            def fetch(a: int, b: int) -> bytes:
+                if slow.is_set() or (cancel is not None and cancel.is_set()):
+                    return b""
+                r = src.open(sess, a, b)
+                try:
+                    return _read(r, b - a + 1) if r.status_code == 206 else b""
+                finally:
+                    r.close()
+
+            r = src.open(sess, 0, media.HEAD - 1 if want else 0)
+            try:
+                pr = _probe_from_response(r)
+                if it.size is None:
+                    it.size = pr.size
+                it.uploaded = it.uploaded or _http_time(r.headers.get("Last-Modified", ""))
+                head = _read(r, media.HEAD) if want else b""
+            finally:
+                r.close()
+            if head and it.size:
+                w, h, ms = media.media_info(it.name, head, it.size, fetch)
+                it.width, it.height, it.duration_ms = w or it.width, h or it.height, ms or it.duration_ms
+        except DownloadBlocked:
+            it.blocked = True
+        except (QuotaExceeded, TransientError) as e:
+            if isinstance(e, QuotaExceeded) or getattr(e, "throttle", False):
+                slow.set()
+            if it.size is None:
+                return
+        except Exception:  # noqa: BLE001
+            if it.size is None:
+                return
+        finally:
+            sess.close()
         on_item(it)
 
     with ThreadPoolExecutor(max_workers=8) as pool:

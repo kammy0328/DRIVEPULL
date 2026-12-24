@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QPushButton, QStyledItemDelegate, QWidget, QStyle
+from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
 from . import motion, style
 
@@ -164,28 +164,104 @@ class ProgressDelegate(QStyledItemDelegate):
         p.restore()
 
 
-class MenuButton(QPushButton):
-    """누르면 위로 메뉴가 열리는 버튼 (오른쪽에 화살표). setMenu 는 왼쪽 정렬 여백이 무시돼서 쓰지 않음."""
+class NavButton(QPushButton):
+    """왼쪽 메뉴 버튼. 오른쪽에 개수를 표시할 수 있다."""
 
-    def __init__(self, menu, parent=None):
+    def __init__(self, text: str, icon: str, parent=None):
         super().__init__(parent)
-        self.menu_ = menu
-        self.clicked.connect(self._open)
+        self.setText(text)
+        self.setIconSize(QSize(18, 18))
+        self.setObjectName("nav")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setIcon(make_icon(icon, "#b4b4b4", 18))
+        self._n = 0
 
-    def _open(self):
-        self.menu_.setMinimumWidth(self.width())
-        self.menu_.ensurePolished()
-        self.menu_.aboutToShow.emit()        # 내용을 먼저 채워야 높이를 알 수 있음
-        h = self.menu_.sizeHint().height()
-        self.menu_.popup(self.mapToGlobal(QPoint(0, -h - 4)))
+    def setText(self, t: str):
+        super().setText("  " + t if t else "")       # 아이콘과 글자 사이 간격
+
+    def set_count(self, n: int):
+        if n != self._n:
+            self._n = n
+            self.setAccessibleDescription(f"{n}개" if n else "")
+            self.update()
+
+    def count(self) -> int:
+        return self._n
 
     def paintEvent(self, e):
         super().paintEvent(e)
+        if not self._n:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(style.MUTED), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        x, y = self.width() - 17, self.height() / 2
-        p.drawPolyline([QPointF(x - 4, y + 2), QPointF(x, y - 2), QPointF(x + 4, y + 2)])
+        f = p.font()
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        t = f"{self._n:,}"
+        w = max(20, p.fontMetrics().horizontalAdvance(t) + 12)
+        r = QRectF(self.width() - w - 10, (self.height() - 18) / 2, w, 18)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(style.ACCENT))
+        p.drawRoundedRect(r, 9, 9)
+        p.setPen(QColor(style.ON_ACCENT))
+        p.drawText(r, Qt.AlignCenter, t)
+
+
+class ElideLabel(QLabel):
+    """칸이 좁으면 가운데를 줄여서 보여주는 글자."""
+
+    def setText(self, t: str):
+        super().setText(t)
+        self.setToolTip(t)
+
+    def minimumSizeHint(self):
+        return QSize(40, super().minimumSizeHint().height())
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.drawText(self.rect(), int(self.alignment()) | Qt.TextSingleLine,
+                   self.fontMetrics().elidedText(self.text(), Qt.ElideMiddle, self.width()))
+
+
+class Bar(QWidget):
+    """얇은 전체 진행 막대. 값이 바뀌면 부드럽게 따라간다."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(4)
+        self._v = 0.0
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(380)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(self._step)
+
+    def _step(self, v):
+        self._v = float(v)
+        self.update()
+
+    def set_value(self, v: float):
+        v = max(0.0, min(1.0, v))
+        if self.anim.state() == QVariantAnimation.Running and self.anim.endValue() == v:
+            return
+        self.anim.stop()
+        if not motion.enabled() or not self.isVisible() or v < self._v:
+            self._step(v)
+        elif v != self._v:
+            self.anim.setStartValue(self._v)
+            self.anim.setEndValue(v)
+            self.anim.start()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#333333"))
+        p.drawRoundedRect(QRectF(self.rect()), 2, 2)
+        if self._v > 0:
+            p.setBrush(QColor(style.ACCENT))
+            p.drawRoundedRect(QRectF(0, 0, max(4.0, self.width() * self._v), 4), 2, 2)
 
 
 class FadeIn:
@@ -215,9 +291,25 @@ class FadeIn:
         self.anim.start()
 
 
+# 16×16 좌표의 선 아이콘. o = 원, r = 둥근 사각형, l = 꺾은선
+LINE_ICONS = {
+    "files": [("r", 2.2, 2.7, 11.6, 10.6, 2.2), ("l", [(5, 6.3), (11, 6.3)]), ("l", [(5, 9.7), (9, 9.7)])],
+    "download": [("l", [(8, 2.4), (8, 9.8)]), ("l", [(4.9, 6.9), (8, 10), (11.1, 6.9)]),
+                 ("l", [(2.6, 10.8), (2.6, 13.4), (13.4, 13.4), (13.4, 10.8)])],
+    "watch": [("o", 8, 8, 5.8), ("l", [(8, 4.7), (8, 8), (10.3, 9.5)])],
+    "settings": [("l", [(2.4, 5), (7.4, 5)]), ("l", [(11.4, 5), (13.6, 5)]), ("o", 9.4, 5, 1.9),
+                 ("l", [(2.4, 11), (4.6, 11)]), ("l", [(8.6, 11), (13.6, 11)]), ("o", 6.6, 11, 1.9)],
+    "user": [("o", 8, 5.3, 2.7), ("l", [(2.8, 13.4), (3.5, 11.4), (5.4, 10.3), (10.6, 10.3), (12.5, 11.4), (13.2, 13.4)])],
+    "search": [("o", 7, 7, 4.3), ("l", [(10.3, 10.3), (13.5, 13.5)])],
+    "list": [("l", [(2.5, 4), (13.5, 4)]), ("l", [(2.5, 8), (13.5, 8)]), ("l", [(2.5, 12), (13.5, 12)])],
+    "grid": [("r", x, y, 4.6, 4.6, 1.2) for x in (2.5, 8.9) for y in (2.5, 8.9)],
+    "recent": [("l", [(4.5, 6.4), (8, 9.8), (11.5, 6.4)])],
+    "folder_line": [("l", [(2.2, 12.8), (2.2, 3.6), (6.2, 3.6), (7.8, 5.4), (13.8, 5.4), (13.8, 12.8), (2.2, 12.8)])],
+}
+
+
 # ---------------------------------------------------------------- 아이콘 (글꼴에 의존하지 않게 직접 그림)
 def make_icon(kind: str, color: str = "#c4c4c4", size: int = 16):
-    from PySide6.QtCore import QPointF
     from PySide6.QtGui import QIcon, QPainterPath, QPixmap
     pm = QPixmap(size * 2, size * 2)   # 고해상도 화면 대응
     pm.setDevicePixelRatio(2.0)
@@ -315,6 +407,18 @@ def make_icon(kind: str, color: str = "#c4c4c4", size: int = 16):
         p.drawLine(QPointF(s * 0.5, y1), QPointF(s * 0.5, y2))
         p.drawLine(QPointF(s * 0.5, y1), QPointF(s * 0.3, y1 + (s * 0.22 if kind == "asc" else -s * 0.22)))
         p.drawLine(QPointF(s * 0.5, y1), QPointF(s * 0.7, y1 + (s * 0.22 if kind == "asc" else -s * 0.22)))
+    elif kind in LINE_ICONS:
+        pen.setWidthF(1.35 * size / 16)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        k = s / 16
+        for shape in LINE_ICONS[kind]:
+            if shape[0] == "o":
+                p.drawEllipse(QPointF(shape[1] * k, shape[2] * k), shape[3] * k, shape[3] * k)
+            elif shape[0] == "r":
+                p.drawRoundedRect(QRectF(*(v * k for v in shape[1:5])), shape[5] * k, shape[5] * k)
+            else:
+                p.drawPolyline([QPointF(x * k, y * k) for x, y in shape[1]])
     p.end()
     return QIcon(pm)
 
