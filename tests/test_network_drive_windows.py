@@ -60,6 +60,7 @@ def test_download_to_share(share, tmp_path, via_local):
         assert hashlib.md5(got.read_bytes()).hexdigest() == MD5 and t.verified
         assert os.listdir(root / name) == ["f.bin"]                    # 임시 파일이 남지 않음
         assert seen == (["downloading", "moving"] if via_local else ["downloading", "verifying"])
-        print(f"\\nSMB {name}: 저장 대기 {100 * dl.disk_time / (dl.disk_time + dl.net_time):.0f}%")
+        print(f"SMB {'staged' if via_local else 'direct'}: disk wait "
+              f"{100 * dl.disk_time / (dl.disk_time + dl.net_time):.0f}% of {dl.disk_time + dl.net_time:.1f}s")
     finally:
         srv.shutdown()
