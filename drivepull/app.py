@@ -7,7 +7,7 @@ import sys
 import threading
 
 from PySide6.QtCore import QByteArray, QObject, Qt, Signal
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import updater
@@ -17,7 +17,8 @@ from .log import setup as log_setup
 from .service import Service
 from .single import SingleInstance
 from .ui.main_window import MainWindow
-from .ui.style import FONTS, SIDE, build_qss, write_icons
+from .ui import style
+from .ui.style import SIDE
 
 
 def resource(name: str) -> str:
@@ -101,6 +102,52 @@ def selftest_unzip(folder: str) -> int:
     return result
 
 
+def selftest_ui(folder: str) -> int:
+    """CI: 빌드된 exe 에 글꼴이 들어갔는지, 창이 실제로 그려지는지. 창 그림을 folder/window.png 로 남긴다. 성공 0."""
+    import time
+
+    from PySide6.QtGui import QFontInfo
+    result, note = 9, ""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        app = QApplication(sys.argv)
+        app.setStyle("Fusion")
+        settings = Settings()                 # 저장된 설정은 읽지도 쓰지도 않음
+        settings.check_updates = False
+        settings.save = lambda: None
+        style.apply(app, settings.accent, folder)
+        family = QFontInfo(app.font()).family()
+        missing = [n for n in style.FONT_FILES if not os.path.exists(os.path.join(style.assets_dir(), "fonts", n))]
+        svc = Service(settings)
+        svc.manager.hold = True               # 남아 있던 대기열을 받기 시작하지 않게
+        win = MainWindow(svc, settings)
+        win.resize(1240, 800)
+        win.show()
+        dark_title(win)
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.05)
+        shot = win.grab()
+        saved = shot.save(os.path.join(folder, "window.png"))
+        note = (f"font={family} missing={missing} window={shot.width()}x{shot.height()} "
+                f"scale={win.devicePixelRatioF()} platform={app.platformName()}")
+        result = 0 if family == "Pretendard" and not missing and saved else 8
+        win._dl_timer.stop()
+        win.hide()
+        if win.tray is not None:
+            win.tray.hide()
+        win.loader.shutdown()
+        svc.shutdown()
+    except Exception as e:  # noqa: BLE001
+        note += " " + repr(e)
+    try:
+        with open(os.path.join(folder, "selftest.txt"), "w", encoding="utf-8") as f:
+            f.write(f"result={result} {note}\n")
+    except OSError:
+        pass
+    return result
+
+
 def selftest_taskbar() -> int:
     """CI: 실제 Windows 창에서 작업 표시줄 진행률 호출이 되는지."""
     from PySide6.QtWidgets import QWidget
@@ -146,6 +193,8 @@ def main() -> int:
             pass
     if len(sys.argv) >= 2 and sys.argv[1] == "--selftest-taskbar":
         return selftest_taskbar()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-ui":
+        return selftest_ui(sys.argv[2])
     log_setup()
     log.info("시작: Drivepull %s (%s, %s)", APP_VERSION, platform.platform(),
              "설치판" if updater.is_installed() else "단일 실행 파일" if updater.is_frozen() else "소스")
@@ -156,11 +205,7 @@ def main() -> int:
         app.styleHints().setColorScheme(Qt.ColorScheme.Dark)     # 안내 창의 제목줄도 어둡게
     except AttributeError:
         pass
-    font = QFont(FONTS)
-    font.setPixelSize(13)
-    app.setFont(font)
     app.setQuitOnLastWindowClosed(False)   # 트레이로 숨긴 동안 안내 창을 닫아도 꺼지지 않게 (종료는 창이 직접)
-    app.setStyleSheet(build_qss(write_icons(app_dir())))
     icon = resource("icon.ico")
     if os.path.exists(icon):
         app.setWindowIcon(QIcon(icon))
@@ -171,6 +216,7 @@ def main() -> int:
         return 0          # 이미 켜져 있음: 그 창을 앞으로 가져오고 끝
 
     settings = Settings.load()
+    style.apply(app, settings.accent, app_dir())      # 글꼴, 포인트 색, 스타일시트
     svc = Service(settings)
     svc.manager.hold = True      # 저장된 로그인을 확인한 뒤에 받기 시작 (비공개 파일을 공개 링크 방식으로 받으려다 실패하지 않게)
     win = MainWindow(svc, settings)

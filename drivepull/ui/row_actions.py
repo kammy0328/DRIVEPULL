@@ -113,8 +113,8 @@ class RowActions(QStyledItemDelegate):
             r = self._rect(opt.rect, slot)
             if self.hover == (uid, slot):
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(style.PANEL if self.pressed == (uid, slot) else "#3a3a3a"))
-                p.drawRoundedRect(QRectF(r), 6, 6)
+                p.setBrush(QColor(style.GLASS if self.pressed == (uid, slot) else style.GLASS_ON))
+                p.drawRoundedRect(QRectF(r), 8, 8)
             icon = self.icons.get(a[1])
             if icon is None:
                 icon = self.icons[a[1]] = make_icon(a[1])

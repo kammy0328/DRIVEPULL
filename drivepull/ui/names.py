@@ -4,14 +4,17 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 
 from . import style
 from .grid import ITEM_ROLE, info_text
 
-TW, TH = 48, 27          # 16:9
-STATES = {"received": ("받음", style.OK), "changed": ("변경됨", style.WARN), "blocked": ("막힘", style.ERR)}
+TW, TH = 60, 34          # 16:9
+
+
+def states() -> dict:
+    return {"received": ("받음", style.OK), "changed": ("변경됨", style.WARN), "blocked": ("막힘", style.ERR)}
 
 
 def state_of(it) -> str:
@@ -36,7 +39,7 @@ class NameDelegate(QStyledItemDelegate):
         if it is None:
             return
         opt.features |= QStyleOptionViewItem.HasDecoration
-        opt.decorationSize = QSize(TW + 6, TH)
+        opt.decorationSize = QSize(TW + 8, TH)
         opt.icon = self._icon(it)
 
     def _icon(self, it) -> QIcon:
@@ -52,23 +55,23 @@ class NameDelegate(QStyledItemDelegate):
 
     def _tile(self, img: QImage | None, key: str) -> QPixmap:
         d = self.dpr
-        pm = QPixmap(int((TW + 6) * d), int(TH * d))
+        pm = QPixmap(int((TW + 8) * d), int(TH * d))
         pm.setDevicePixelRatio(d)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         r = QRectF(0, 0, TW, TH)
         shape = QPainterPath()
-        shape.addRoundedRect(r, 4, 4)
+        shape.addRoundedRect(r, 6, 6)
         if key == "folder":
             p.setPen(Qt.NoPen)
-            x, w = (TW - 24) / 2, 24
-            p.setBrush(QColor("#6e6e6e"))
-            p.drawRoundedRect(QRectF(x, 4, 11, 8), 2, 2)
-            p.setBrush(QColor("#9a9a9a"))
-            p.drawRoundedRect(QRectF(x, 7, w, 16), 2.5, 2.5)
+            x, w = (TW - 28) / 2, 28
+            p.setBrush(QColor("#6b6b76"))
+            p.drawRoundedRect(QRectF(x, 6, 13, 9), 2.5, 2.5)
+            p.setBrush(QColor("#a2a2ae"))
+            p.drawRoundedRect(QRectF(x, 10, w, 18), 3.5, 3.5)
         else:
-            p.fillPath(shape, QColor(style.WELL if img is not None else style.PANEL2))
+            p.fillPath(shape, QColor(style.WELL if img is not None else style.GLASS_HI))
             if img is not None:
                 p.setClipPath(shape)
                 k = min(TW / img.width(), TH / img.height())      # 세로 영상도 잘리지 않게 전체를 보여줌
@@ -77,8 +80,8 @@ class NameDelegate(QStyledItemDelegate):
                             img.scaled(int(w * d * 2), int(h * d * 2), Qt.KeepAspectRatio, Qt.SmoothTransformation))
             else:
                 f = p.font()
-                f.setPixelSize(9)
-                f.setBold(True)
+                f.setPixelSize(10)
+                f.setWeight(f.Weight.DemiBold)
                 p.setFont(f)
                 p.setPen(QColor(style.MUTED))
                 p.drawText(r, Qt.AlignCenter, key[1:] or "파일")
@@ -100,24 +103,27 @@ class InfoDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         x = opt.rect.left() + 6
-        st = STATES.get(state_of(it))
+        st = states().get(state_of(it))
         if st:
             f = p.font()
             f.setPixelSize(11)
+            f.setWeight(f.Weight.DemiBold)
             p.setFont(f)
-            w = p.fontMetrics().horizontalAdvance(st[0]) + 14
-            r = QRectF(x, opt.rect.center().y() - 9, w, 19)
+            w = p.fontMetrics().horizontalAdvance(st[0]) + 16
+            r = QRectF(x, opt.rect.center().y() - 10, w, 21)
             c = QColor(st[1])
-            c.setAlpha(34)
+            c.setAlpha(38)
             p.setPen(Qt.NoPen)
             p.setBrush(c)
-            p.drawRoundedRect(r, 9.5, 9.5)
+            p.drawRoundedRect(r, 10.5, 10.5)
             p.setPen(QColor(st[1]))
             p.drawText(r, Qt.AlignCenter, st[0])
             x += w + 8
-        p.setFont(opt.font)
+        f = style.tabular(QFont(opt.font))
+        f.setPixelSize(13)
+        p.setFont(f)
         p.setPen(QColor(style.MUTED))
         r = QRectF(x, opt.rect.top() - 1, max(0, opt.rect.right() - x - 4), opt.rect.height())
         p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft,
-                   opt.fontMetrics.elidedText(info_text(it), Qt.ElideRight, int(r.width())))
+                   p.fontMetrics().elidedText(info_text(it), Qt.ElideRight, int(r.width())))
         p.restore()

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit
 
 from . import style
 from .columns import Columns
+from .glass import Panel
 from .widgets import fmt_size, make_icon, natural_key, reveal
 
 FID = Qt.UserRole + 1
@@ -85,7 +86,8 @@ class HistoryPage(QWidget):
         self.tree.setTextElideMode(Qt.ElideMiddle)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.headerItem().setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-        self.cols = Columns(self.tree, "history", settings, {0: 380, 1: 84, 2: 136, 3: 320}, fill_col=0)
+        self.cols = Columns(self.tree, "history2", settings, {0: 380, 1: 88, 2: 150, 3: 300}, fill_col=0)
+        self.tree.setFont(style.tabular(self.tree.font()))
         self.tree.setSortingEnabled(True)
         self.tree.header().setSortIndicator(2, Qt.DescendingOrder)
         self.tree.itemDoubleClicked.connect(lambda q, _: self._open(q))
@@ -93,9 +95,9 @@ class HistoryPage(QWidget):
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
         QShortcut(QKeySequence.Delete, self.tree, self.forget_selected, context=Qt.WidgetShortcut)
-        v.addWidget(self.tree, 1)
+        v.addWidget(Panel(self.tree), 1)
         self.empty = QLabel("")
-        self.empty.setObjectName("muted")
+        self.empty.setObjectName("emptySub")
         self.empty.setAlignment(Qt.AlignCenter)
         v.addWidget(self.empty, 1)
         self.refresh()
@@ -136,7 +138,7 @@ class HistoryPage(QWidget):
             q.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
             q.setToolTip(0, path)
             q.setToolTip(3, path)
-            for c in (2, 3):
+            for c in (1, 2, 3):
                 q.setForeground(c, QColor(style.MUTED))
             items.append(q)
         self.tree.addTopLevelItems(items)

@@ -65,6 +65,14 @@ jobs:
           Get-Content "$env:RUNNER_TEMP\unzip_selftest\selftest.txt" -Encoding UTF8
           if ($p.ExitCode -ne 0) { throw "unzip selftest failed: $($p.ExitCode)" }
 
+      # 빌드된 exe 에 글꼴이 들어갔는지 확인하고, exe 가 실제로 그린 창을 그림으로 남긴다
+      - name: Exe UI selftest
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\DRIVEPULL.exe -ArgumentList "--selftest-ui","$env:RUNNER_TEMP\ui_selftest" -Wait -PassThru
+          Get-Content "$env:RUNNER_TEMP\ui_selftest\selftest.txt" -Encoding UTF8
+          if ($p.ExitCode -ne 0) { throw "ui selftest failed: $($p.ExitCode)" }
+
       # 설치 패키지: 폴더형 빌드라 실행할 때 압축을 풀지 않아서 더 빨리 켜짐
       - name: Build installer
         shell: pwsh
@@ -84,7 +92,15 @@ jobs:
 
       # 실제 Windows 글꼴로 그린 화면 (디자인 확인용)
       - name: UI screenshots
-        run: python tools/shots.py shots
+        shell: pwsh
+        run: |
+          python tools/shots.py shots
+          $env:QT_SCALE_FACTOR = "1.5"            # 화면 배율 150% 에서의 모습
+          python tools/shots.py shots\150
+          Remove-Item Env:QT_SCALE_FACTOR
+          $env:DP_ACCENT = "silver"
+          python tools/shots.py shots\silver
+          Copy-Item "$env:RUNNER_TEMP\ui_selftest\window.png" shots\exe_window.png
 
       - uses: actions/upload-artifact@v4
         with:

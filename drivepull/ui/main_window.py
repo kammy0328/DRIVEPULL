@@ -22,6 +22,7 @@ from ..service import Service
 from ..updater import Updater
 from . import style
 from .columns import Columns
+from .glass import Canvas, GlassFrame, Panel
 from .logo import LogoMark
 from .motion import DropOverlay, TabLine, Toast
 from .grid import ThumbGrid, fmt_when, info_text, sort_value
@@ -32,8 +33,8 @@ from .settings_dialog import SettingsDialog
 from .taskbar import Taskbar
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
-from .widgets import (PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate, Spinner,
-                      fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
+from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate,
+                      Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
@@ -138,7 +139,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Drivepull")
         self.resize(1240, 800)
-        self.setMinimumSize(1160, 640)
+        self.setMinimumSize(1180, 660)
         self._build()
         # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
         # (화면이 다 만들어진 뒤에 켜야 함)
@@ -210,18 +211,18 @@ class MainWindow(QMainWindow):
 
     # ================================================================ 레이아웃
     def _build(self):
-        root = QWidget()
+        root = Canvas()
         root.setObjectName("root")
         self.setCentralWidget(root)
         h = QHBoxLayout(root)
-        h.setContentsMargins(0, 0, 0, 0)
+        h.setContentsMargins(10, 10, 0, 10)
         h.setSpacing(0)
         self._build_link_field()
         h.addWidget(self._build_side())
 
         body = QWidget()
         v = QVBoxLayout(body)
-        v.setContentsMargins(28, 20, 28, 20)
+        v.setContentsMargins(26, 14, 28, 12)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_files_page())
         self.pages.addWidget(self._build_dl_page())
@@ -233,7 +234,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.history_page)
         v.addWidget(self.pages, 1)
         h.addWidget(body, 1)
-        self.toast = Toast(body, bottom=104)
+        self.toast = Toast(body, bottom=108)
         self.drop = DropOverlay(root)
         self.setAcceptDrops(True)
         QShortcut(QKeySequence.Paste, self, self._paste_link)   # 입력칸 밖에서도 Ctrl+V 로 바로 불러오기
@@ -244,16 +245,16 @@ class MainWindow(QMainWindow):
         self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
     def _build_side(self) -> QWidget:
-        side = QFrame()
+        side = GlassFrame(20, 0.7)        # 창 안에 떠 있는 유리판
         side.setObjectName("side")
-        side.setFixedWidth(196)
+        side.setFixedWidth(214)
         v = QVBoxLayout(side)
-        v.setContentsMargins(12, 20, 12, 14)
-        v.setSpacing(2)
+        v.setContentsMargins(12, 20, 12, 12)
+        v.setSpacing(3)
         top = QHBoxLayout()
-        top.setContentsMargins(10, 0, 0, 0)
-        top.setSpacing(10)
-        self.mark = LogoMark(20)
+        top.setContentsMargins(12, 0, 0, 0)
+        top.setSpacing(11)
+        self.mark = LogoMark(22)
         logo = QLabel("Drivepull")
         logo.setObjectName("logo")
         top.addWidget(self.mark)
@@ -310,7 +311,7 @@ class MainWindow(QMainWindow):
 
     def _build_link_field(self):
         """링크 입력칸. 시작 화면에서는 가운데 크게, 목록이 열리면 위쪽으로 옮긴다."""
-        self.link_field = QFrame()
+        self.link_field = GlassFrame(18, 1.15)
         self.link_field.setObjectName("linkField")
         row = QHBoxLayout(self.link_field)
         row.setContentsMargins(6, 0, 6, 0)
@@ -516,9 +517,10 @@ class MainWindow(QMainWindow):
         self.tree.headerItem().setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.tree.header()
         # 열 너비: 드래그 조절, 경계 더블클릭으로 내용 맞춤, 머리글 우클릭 메뉴, 너비 기억
-        self.tree_cols = Columns(self.tree, "files2", self.s,
-                                 {0: 420, 1: 178, 2: 80, 3: 58, 4: 92, 5: 92}, fill_col=0)
-        self.tree_cols.name_extra = 62        # 이름 앞 썸네일 자리
+        self.tree_cols = Columns(self.tree, "files3", self.s,
+                                 {0: 400, 1: 190, 2: 84, 3: 60, 4: 72, 5: 112}, fill_col=0)
+        self.tree_cols.name_extra = 76        # 이름 앞 썸네일 자리
+        self.tree.setFont(style.tabular(self.tree.font()))
         self.names = NameDelegate(self.tree, self.loader)
         self.tree.setItemDelegateForColumn(0, self.names)
         self.tree.setItemDelegateForColumn(1, InfoDelegate(self.tree))
@@ -542,7 +544,7 @@ class MainWindow(QMainWindow):
         self.grid.play_requested.connect(self.play_item)
         self.tree.itemDoubleClicked.connect(self._tree_double)
         self.view_stack = QStackedWidget()
-        self.view_stack.addWidget(self.tree)
+        self.view_stack.addWidget(Panel(self.tree))
         self.view_stack.addWidget(self.grid)
         self.view_stack.addWidget(self._build_empty())
         self._view_fades = [FadeIn(self.view_stack.widget(i)) for i in range(2)]
@@ -551,10 +553,10 @@ class MainWindow(QMainWindow):
         self.view_group.button(0).setChecked(True)
         self.view_stack.setCurrentIndex(2)   # 불러오기 전에는 안내 화면
 
-        self.footer = bottom = QFrame()
+        self.footer = bottom = GlassFrame(20, 1.0)
         bottom.setObjectName("footer")
         bl = QHBoxLayout(bottom)
-        bl.setContentsMargins(10, 10, 10, 10)
+        bl.setContentsMargins(10, 10, 12, 10)
         bl.setSpacing(6)
         self.dest_btn = QPushButton()
         self.dest_btn.setObjectName("dest")
@@ -652,12 +654,12 @@ class MainWindow(QMainWindow):
         self.empty_sub.setAlignment(Qt.AlignCenter)
         self.empty_sub.setMinimumWidth(560)
         self._empty_kind = "start"
-        self.empty_sub.setObjectName("muted")
+        self.empty_sub.setObjectName("emptySub")
         for x in (self.empty_title, self.empty_sub):
             v.addWidget(x, 0, Qt.AlignHCenter)
         v.addSpacing(18)
         hero = QWidget()
-        hero.setFixedWidth(600)
+        hero.setFixedWidth(640)
         self.hero_slot = QVBoxLayout(hero)
         self.hero_slot.setContentsMargins(0, 0, 0, 0)
         v.addWidget(hero, 0, Qt.AlignHCenter)
@@ -669,7 +671,7 @@ class MainWindow(QMainWindow):
         v.addSpacing(10)
         v.addWidget(self.clip_btn, 0, Qt.AlignHCenter)
         self.recent_box = QWidget()
-        self.recent_box.setFixedWidth(600)
+        self.recent_box.setFixedWidth(640)
         rb = QVBoxLayout(self.recent_box)
         rb.setContentsMargins(0, 14, 0, 0)
         rb.setSpacing(2)
@@ -749,13 +751,15 @@ class MainWindow(QMainWindow):
         self.dl_actions = RowActions(self.dl, 6)
         self.dl_actions.clicked.connect(self._row_action)
         self.dl.setItemDelegateForColumn(6, self.dl_actions)
+        self.dl.setItemDelegateForColumn(5, StatusDelegate(self.dl))
+        self.dl.setFont(style.tabular(self.dl.font()))
         self._dl_seen: dict[str, tuple] = {}       # 줄마다 마지막으로 그린 내용 (안 바뀐 줄은 다시 쓰지 않음)
         self._pace_told = False                    # 구글 요청 제한 안내를 한 번만
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
-        self.dl_cols = Columns(self.dl, "downloads4", self.s,
-                               {0: 320, 1: 84, 2: 150, 3: 92, 4: 80, 5: 220, 6: 104},
+        self.dl_cols = Columns(self.dl, "downloads5", self.s,
+                               {0: 300, 1: 80, 2: 148, 3: 92, 4: 78, 5: 216, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)
@@ -764,10 +768,10 @@ class MainWindow(QMainWindow):
         self.dl.setContextMenuPolicy(Qt.CustomContextMenu)
         self.dl.customContextMenuRequested.connect(self._dl_menu)
         self.dl.itemDoubleClicked.connect(lambda it, _: self._open_folder([it.data(0, ITEM_ROLE)]))
-        v.addWidget(self.dl, 1)
+        v.addWidget(Panel(self.dl), 1)
 
         self.empty_dl = QLabel("받는 파일이 여기에 나와요\n파일 선택에서 받을 파일을 고르세요")
-        self.empty_dl.setObjectName("muted")
+        self.empty_dl.setObjectName("emptySub")
         self.empty_dl.setAlignment(Qt.AlignCenter)
         v.addWidget(self.empty_dl, 1)
         return w
@@ -1375,9 +1379,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._elide_dest)
         if obj is self.link and ev.type() in (QEvent.FocusIn, QEvent.FocusOut):
             # 입력칸과 버튼이 한 상자라서 포커스 테두리는 바깥 상자에 표시
-            self.link_field.setProperty("focused", ev.type() == QEvent.FocusIn)
-            self.link_field.style().unpolish(self.link_field)
-            self.link_field.style().polish(self.link_field)
+            self.link_field.set_lit(ev.type() == QEvent.FocusIn)
         if (ev.type() == QEvent.MouseButtonPress
                 and ev.button() in (Qt.BackButton, Qt.ForwardButton)
                 and isinstance(obj, QWidget) and obj.window() is self
@@ -1701,11 +1703,15 @@ class MainWindow(QMainWindow):
                          else "완료 · 압축 못 풂" if unzip_failed
                          else "완료 · 검증됨" if t.verified else "완료 · 검증 안 됨")
             q.setText(5, label)
-            color = {"done": style.OK, "skipped": style.OK, "error": style.ERR, "waiting": style.WARN,
-                     "offline": style.WARN, "canceled": style.MUTED,
-                     "paused": style.MUTED, "queued": style.MUTED}.get(t.status, style.TEXT)
+            # 색은 앞의 점에만: 받는 중 = 포인트 색, 완료 = 초록, 기다림 = 노랑, 오류 = 빨강
+            dot = {"done": style.OK, "skipped": style.OK, "error": style.ERR, "waiting": style.WARN,
+                   "offline": style.WARN, "verifying": style.WARN, "moving": style.WARN, "unzipping": style.WARN,
+                   "canceled": style.FAINT, "paused": style.DIM, "queued": style.FAINT}.get(t.status, style.TINT)
             if t.status == "done" and not t.unzipped and t.note.startswith("압축"):
-                color = style.WARN
+                dot = style.WARN
+            q.setData(5, DOT_ROLE, dot)
+            color = (style.ERR if t.status == "error" else style.TEXT if t.status in RUNNING + PARKED
+                     else style.MUTED)
             q.setForeground(5, QColor(color))
             tip = t.dest + (f"\n{t.error}" if t.error else "") + (f"\n{t.note}" if t.note else "")
             if t.status == "done":

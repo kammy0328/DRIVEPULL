@@ -7,7 +7,7 @@ import time
 tmp = tempfile.mkdtemp()
 os.environ["APPDATA"] = os.environ["XDG_CONFIG_HOME"] = tmp
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from PySide6.QtGui import QColor, QFont, QFontInfo, QImage, QLinearGradient, QPainter  # noqa: E402
+from PySide6.QtGui import QColor, QFontInfo, QImage, QLinearGradient, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from drivepull.config import Settings, app_dir  # noqa: E402
@@ -16,17 +16,14 @@ from drivepull.engine import Task  # noqa: E402
 from drivepull.service import Service  # noqa: E402
 from drivepull.ui.main_window import MainWindow  # noqa: E402
 from drivepull.ui.settings_dialog import SettingsDialog  # noqa: E402
-from drivepull.ui.style import FONTS, build_qss, write_icons  # noqa: E402
+from drivepull.ui import style  # noqa: E402
 
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 app = QApplication([])
 app.setStyle("Fusion")
-font = QFont(FONTS)
-font.setPixelSize(13)
-app.setFont(font)
-app.setStyleSheet(build_qss(write_icons(app_dir())))
-print("font:", QFontInfo(font).family(), app.platformName())
+style.apply(app, os.environ.get("DP_ACCENT", "blue"), app_dir())
+print("font:", QFontInfo(app.font()).family(), app.platformName())
 G = 1 << 30
 s = Settings.load()
 s.check_updates = False
@@ -144,4 +141,48 @@ svc.manager.pacer.hits = 0
 d = SettingsDialog(s, w)
 d.show()
 shot("5_settings", d)
+d.close()
+
+# 실제 화면을 찍는다: 제목줄 색, 메뉴·펼친 목록의 투명한 모서리, 안내 창은 창을 그림으로 옮겨서는 알 수 없다
+if app.platformName() == "windows":
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMenu, QMessageBox
+
+    from drivepull.app import dark_title
+
+    def screen(name):
+        end = time.time() + 0.6
+        while time.time() < end:
+            app.processEvents()
+        pm = app.primaryScreen().grabWindow(0)
+        print("screen:", name, pm.width(), pm.height())
+        pm.save(os.path.join(out, name + ".png"))
+
+    def close_menus():
+        for x in app.topLevelWidgets():
+            if isinstance(x, QMenu) and x.isVisible():
+                x.close()
+
+    w.move(20, 20)
+    w.raise_()
+    w.activateWindow()
+    dark_title(w)
+    w._switch_page(1)
+    screen("9a_screen_window")
+    row = w.dl.topLevelItem(2)
+    w.dl.setCurrentItem(row)
+    QTimer.singleShot(500, lambda: (screen("9b_screen_menu"), close_menus()))
+    w._dl_menu(w.dl.visualItemRect(row).center())
+    box = QMessageBox(QMessageBox.Question, "받다 만 파일", "받다 만 파일 3개(12.4 GB)를 지울까요?\n남겨두면 다음에 이어받아요.",
+                      parent=w)
+    box.addButton("남겨두기", QMessageBox.RejectRole)
+    box.setDefaultButton(box.addButton("지우기", QMessageBox.AcceptRole))
+    box.show()
+    dark_title(box)
+    screen("9c_screen_ask")
+    box.close()
+    w._switch_page(0)
+    w._set_view(1)
+    w.sort_combo.showPopup()
+    screen("9d_screen_combo")
 os._exit(0)
