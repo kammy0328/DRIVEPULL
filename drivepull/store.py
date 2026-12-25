@@ -17,13 +17,37 @@ def load_json(path: Path, default):
         return default
 
 
-def save_json(path: Path, data) -> None:
-    tmp = Path(str(path) + ".tmp")
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
+_file_locks: dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
+
+
+def file_lock(path) -> threading.Lock:
+    """파일마다 하나씩인 잠금."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _file_locks_guard:
+        return _file_locks.setdefault(key, threading.Lock())
+
+
+def save_json(path, data) -> bool:
+    """임시 파일에 쓴 뒤 바꿔치기해서 저장한다. 같은 파일은 한 번에 한 스레드만 쓴다: 두 스레드가 같은 임시 파일에
+    겹쳐 쓰면 내용이 섞여서 파일이 깨지고, 다음에 켤 때 목록이 통째로 사라진다.
+    data 가 함수면 잠금을 잡은 뒤에 불러서, 나중에 쓰는 쪽이 그 순간의 최신 내용을 남긴다."""
+    tmp = str(path) + ".tmp"
+    with file_lock(path):
+        try:
+            if callable(data):
+                data = data()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, path)
+                    return True
+                except PermissionError:      # Windows: 백신 등이 파일을 잠깐 잡고 있음
+                    time.sleep(0.03 * (attempt + 1))
+        except OSError:
+            pass
+        return False
 
 
 def signature(md5: Optional[str], size: Optional[int], modified: str = "") -> dict:

@@ -24,6 +24,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from .log import log
+from .store import save_json
 
 CHUNK = 1 << 20            # 1 MiB 단위로 읽기
 MIN_SPLIT = 4 << 20        # 구간을 나눌 최소 크기
@@ -1577,23 +1578,22 @@ class DownloadManager:
     def save_queue(self) -> None:
         if not self.queue_path:
             return
-        with self.lock:
-            # 앱이 꺼지면서 멈춘 작업과 아직 이어받기를 시작하지 못한 작업은 "받는 중이었음"으로 남긴다
-            again = self._resume_next | set(self.interrupted)
-            data = []
-            for t in self.tasks:
-                d = t.to_dict()
-                if t.uid in again and d["status"] == "paused":
-                    d["status"] = "queued"
-                data.append(d)
-            self._dirty = False
-        tmp = str(self.queue_path) + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, self.queue_path)
-        except OSError:
-            pass
+
+        def snapshot() -> list:
+            with self.lock:
+                # 앱이 꺼지면서 멈춘 작업과 아직 이어받기를 시작하지 못한 작업은 "받는 중이었음"으로 남긴다
+                again = self._resume_next | set(self.interrupted)
+                data = []
+                for t in self.tasks:
+                    d = t.to_dict()
+                    if t.uid in again and d["status"] == "paused":
+                        d["status"] = "queued"
+                    data.append(d)
+                self._dirty = False
+            return data
+
+        # 스케줄러, 종료 절차, 화면이 저마다 저장을 부른다. 차례로 쓰지 않으면 파일이 깨진다 (save_json 설명 참고)
+        save_json(self.queue_path, snapshot)
 
     def load_queue(self) -> None:
         if not self.queue_path or not os.path.exists(self.queue_path):
@@ -1601,7 +1601,8 @@ class DownloadManager:
         try:
             with open(self.queue_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            log.warning("이전 다운로드 목록을 읽지 못함: %r", e)
             return
         with self.lock:
             for d in data:

@@ -359,3 +359,47 @@ def test_installed_update_files_are_removed(tmp_path, monkeypatch):
         (up / n).write_bytes(b"x")
     updater.cleanup_old()
     assert [f.name for f in up.iterdir()] == ["0.15.0_DRIVEPULL_Setup.exe"]      # 받아 둔 새 버전은 남김
+
+
+def test_queue_file_survives_saves_from_several_threads(tmp_path):
+    """스케줄러, 종료 절차, 화면이 동시에 목록을 저장해도 파일이 깨지지 않아야 한다.
+    (같은 임시 파일에 겹쳐 써서 내용이 섞이면, 다음에 켤 때 다운로드 목록이 통째로 사라진다)"""
+    q = tmp_path / "q.json"
+    m = DownloadManager(S(), lambda t: None, q)
+    m.hold = True
+    m.tasks = [Task(name=f"촬영본_{i:04d}.mov", dest=str(tmp_path / f"{i}.mov"), source={"id": str(i)},
+                    size=1 << 30, status="paused") for i in range(400)]
+    stop = threading.Event()
+
+    def saver():
+        while not stop.is_set():
+            m.save_queue()
+    savers = [threading.Thread(target=saver) for _ in range(4)]
+    for th in savers:
+        th.start()
+    broken, reads = [], 0
+    end = time.time() + 2.0
+    while time.time() < end:
+        try:
+            with open(q, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:                       # 아직 없거나, 바꿔치기하는 순간 (Windows)
+            time.sleep(0.002)
+            continue
+        reads += 1
+        try:
+            if len(json.loads(text)) != 400:
+                broken.append("개수가 다름")
+        except ValueError as e:
+            broken.append(repr(e))
+        time.sleep(0.002)
+    stop.set()
+    for th in savers:
+        th.join()
+    m.shutdown()
+    assert reads > 20 and not broken, (reads, broken[:3])
+    m2 = DownloadManager(S(), lambda t: None, q)
+    m2.hold = True
+    m2.load_queue()
+    assert len(m2.tasks) == 400
+    m2.shutdown()
