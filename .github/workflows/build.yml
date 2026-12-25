@@ -57,6 +57,14 @@ jobs:
           Get-Content tests\data\prores4444_moov_end.mov.selftest.txt
           if ($p.ExitCode -ne 0) { throw "player selftest failed: $($p.ExitCode)" }
 
+      # 빌드된 exe 로 zip 을 실제로 풀어 본다 (Windows 탐색기 방식 Deflate64, 한글 이름)
+      - name: Exe unzip selftest
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\DRIVEPULL.exe -ArgumentList "--selftest-unzip","$env:RUNNER_TEMP\unzip_selftest" -Wait -PassThru
+          Get-Content "$env:RUNNER_TEMP\unzip_selftest\selftest.txt" -Encoding UTF8
+          if ($p.ExitCode -ne 0) { throw "unzip selftest failed: $($p.ExitCode)" }
+
       # 설치 패키지: 폴더형 빌드라 실행할 때 압축을 풀지 않아서 더 빨리 켜짐
       - name: Build installer
         shell: pwsh

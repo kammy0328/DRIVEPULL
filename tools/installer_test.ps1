@@ -43,6 +43,7 @@ Need ((Run $exe @("--selftest-player","tests\data\prores4444_moov_end.mov")) -eq
 Remove-Item Env:QT_QPA_PLATFORM
 
 Need ((Run $exe @("--selftest-taskbar")) -eq 0) "taskbar progress works"
+Need ((Run $exe @("--selftest-unzip", "`"$env:TEMP\dp_unzip_test`"")) -eq 0) "installed exe unpacks zip"
 $a = Start-Process $exe -PassThru; Start-Sleep 10
 Need (-not $a.HasExited) "app starts"
 $logFile = "$env:APPDATA\DRIVEPULL\drivepull.log"

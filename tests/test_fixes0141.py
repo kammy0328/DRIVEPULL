@@ -19,7 +19,7 @@ class S:
 
 @pytest.fixture
 def mgr(tmp_path, monkeypatch):
-    monkeypatch.setattr(DownloadManager, "_start", lambda self, t: None)     # 실제로 받지는 않음
+    monkeypatch.setattr(DownloadManager, "_start", lambda self, t, small=False: None)     # 실제로 받지는 않음
     m = DownloadManager(S(), lambda t: None, tmp_path / "queue.json")
     yield m
     m.shutdown()
