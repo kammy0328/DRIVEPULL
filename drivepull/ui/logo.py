@@ -12,6 +12,7 @@ from . import motion, style
 BARS = (0.42, 0.70, 1.0, 0.70, 0.42)
 BARS_SMALL = (0.56, 1.0, 0.56)      # 20px 이하: 막대 3개라야 뭉개지지 않음
 FILL = 0.62                         # 막대 폭 / 간격
+ICON_TILE, ICON_MARK = "#f2f2f2", "#161616"      # 앱 아이콘은 포인트 색과 상관없이 늘 같은 모양
 
 
 def draw_mark(p: QPainter, r: QRectF, color: str, small: bool = False, flow: float | None = None,
@@ -38,11 +39,11 @@ def app_icon(size: int) -> QImage:
     pad = 0 if size <= 32 else size * 0.04
     tile = QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(style.ACCENT))
+    p.setBrush(QColor(ICON_TILE))
     p.drawRoundedRect(tile, tile.width() * 0.23, tile.width() * 0.23)
     mx = tile.width() * (0.24 if small else 0.23)
     my = tile.width() * 0.24
-    draw_mark(p, tile.adjusted(mx, my + tile.width() * 0.02, -mx, -my + tile.width() * 0.02), style.ON_ACCENT, small)
+    draw_mark(p, tile.adjusted(mx, my + tile.width() * 0.02, -mx, -my + tile.width() * 0.02), ICON_MARK, small)
     p.end()
     return im
 

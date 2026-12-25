@@ -7,13 +7,14 @@ import sys
 import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
 from . import motion, style
 
 PROGRESS_ROLE = Qt.UserRole + 10
 STATUS_ROLE = Qt.UserRole + 11
+DOT_ROLE = Qt.UserRole + 12       # 상태 칸 앞의 점 색
 UID_ROLE = Qt.UserRole + 1
 
 
@@ -85,11 +86,11 @@ def fmt_eta(sec) -> str:
 class Spinner(QWidget):
     """로딩 표시용 회전 원호."""
 
-    def __init__(self, size: int = 18, color: str = style.ACCENT, parent=None):
+    def __init__(self, size: int = 18, color: str | None = None, parent=None):
         super().__init__(parent)
         self.setFixedSize(size, size)
         self._angle = 0
-        self._color = QColor(color)
+        self._color = color           # None 이면 포인트 색
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self.hide()
@@ -113,7 +114,7 @@ class Spinner(QWidget):
         pen = QPen(QColor(255, 255, 255, 36), 2)
         p.setPen(pen)
         p.drawEllipse(r)
-        pen.setColor(self._color)
+        pen.setColor(QColor(self._color or style.TINT))
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
         p.drawArc(r, int(-self._angle * 16), int(100 * 16))
@@ -122,11 +123,18 @@ class Spinner(QWidget):
 class ProgressDelegate(QStyledItemDelegate):
     """표 안의 둥근 진행 막대."""
 
-    COLORS = {
-        "done": style.OK, "skipped": style.OK, "error": style.ERR, "paused": "#707070",
-        "verifying": style.WARN, "moving": style.WARN, "unzipping": style.WARN, "waiting": style.WARN,
-        "offline": style.WARN,
-    }
+    @staticmethod
+    def color_of(status: str) -> str | None:
+        """상태에 따른 막대 색. None 이면 포인트 색(받는 중)."""
+        if status in ("done", "skipped"):
+            return style.OK
+        if status == "error":
+            return style.ERR
+        if status in ("paused", "canceled"):
+            return style.DIM
+        if status in ("verifying", "moving", "unzipping", "waiting", "offline"):
+            return style.WARN
+        return None
 
     MOVING = ("downloading", "starting", "verifying", "moving", "unzipping")
 
@@ -178,8 +186,7 @@ class ProgressDelegate(QStyledItemDelegate):
             self.timer.stop()
 
     def paint(self, p: QPainter, opt, idx):
-        if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor(style.SELECT))
+        item_bg(p, opt)
         val = idx.data(PROGRESS_ROLE)
         status = idx.data(STATUS_ROLE) or ""
         if val is None:
@@ -188,28 +195,87 @@ class ProgressDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(opt.rect).adjusted(6, 0, -6, 0)
-        h = 4
-        bar = QRectF(r.left(), r.center().y() - h / 2, r.width() - 44, h)
+        h = 5
+        bar = QRectF(r.left(), r.center().y() - h / 2, r.width() - 46, h)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#333333"))
-        p.drawRoundedRect(bar, 2, 2)
-        color = QColor(self.COLORS.get(status, style.ACCENT))
+        p.setBrush(QColor(style.GLASS_ON))
+        p.drawRoundedRect(bar, h / 2, h / 2)
         if val > 0:
             fill = QRectF(bar.left(), bar.top(), max(h, bar.width() * min(1.0, val)), h)
-            p.setBrush(color)
-            p.drawRoundedRect(fill, 2, 2)
+            p.setBrush(bar_brush(fill, self.color_of(status)))
+            p.drawRoundedRect(fill, h / 2, h / 2)
         if status == "starting" and motion.enabled():
             # 연결 중: 짧은 빛이 지나감 (진행률이 아직 없어도 멈춘 게 아님을 보여줌)
             w = bar.width() * 0.22
             x = bar.left() - w + (bar.width() + w) * self.phase
             p.setClipRect(bar)
-            p.setBrush(QColor(style.MUTED))
-            p.drawRoundedRect(QRectF(x, bar.top(), w, h), 2, 2)
+            p.setBrush(QColor(style.TINT))
+            p.drawRoundedRect(QRectF(x, bar.top(), w, h), h / 2, h / 2)
             p.setClipping(False)
+        f = style.tabular(p.font())
+        f.setPixelSize(12)
+        p.setFont(f)
         p.setPen(QColor(style.MUTED))
         p.drawText(QRectF(bar.right() + 6, opt.rect.top(), 40, opt.rect.height()),
                    Qt.AlignVCenter | Qt.AlignRight, f"{val * 100:.0f}%")
         p.restore()
+
+
+def bar_brush(fill: QRectF, color: str | None = None):
+    """진행 막대 채움. 받는 중(포인트 색)은 왼쪽에서 오른쪽으로 밝아지는 그라데이션, 나머지는 상태 색."""
+    if color is not None:
+        return QColor(color)
+    g = QLinearGradient(fill.topLeft(), fill.topRight())
+    g.setColorAt(0.0, QColor(style.ACCENT))
+    g.setColorAt(1.0, QColor(style.TINT))
+    return g
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """상태 칸: 색 점 하나와 글자. 색은 점에만 써서 표가 알록달록해지지 않게 한다."""
+
+    def paint(self, p: QPainter, opt, idx):
+        item_bg(p, opt)
+        text = idx.data(Qt.DisplayRole) or ""
+        dot = idx.data(DOT_ROLE)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        x = opt.rect.left() + 8
+        if dot:
+            c = QColor(dot)
+            halo = QColor(c)
+            halo.setAlphaF(0.22)
+            cy = opt.rect.center().y() + 0.5
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(x + 4, cy), 6.5, 6.5)
+            p.setBrush(c)
+            p.drawEllipse(QPointF(x + 4, cy), 3.5, 3.5)
+            x += 18
+        fg = idx.data(Qt.ForegroundRole)
+        p.setPen(fg.color() if fg is not None else QColor(style.TEXT))
+        p.setFont(style.tabular(QFont(opt.font)))        # 남은 초가 바뀔 때 글자가 좌우로 흔들리지 않게
+        r = QRectF(x, opt.rect.top(), max(0, opt.rect.right() - x - 4), opt.rect.height())
+        p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(text, Qt.ElideRight, int(r.width())))
+        p.restore()
+
+
+class NumDelegate(QStyledItemDelegate):
+    """숫자 칸(크기·속도·시간·날짜): 폭이 같은 숫자로 그려서 줄마다 자리가 맞고 값이 바뀌어도 흔들리지 않는다.
+    이름 칸에는 쓰지 않는다 (숫자 사이가 벌어져 보임)."""
+
+    def initStyleOption(self, opt, idx):
+        super().initStyleOption(opt, idx)
+        opt.font = style.tabular(QFont(opt.font))
+
+
+def item_bg(p: QPainter, opt) -> None:
+    """직접 그리는 칸도 줄 바탕(마우스 올림·선택)은 다른 칸과 똑같이 (안 그러면 그 칸만 비어 보임)."""
+    w = opt.widget
+    if w is not None:
+        w.style().drawPrimitive(QStyle.PE_PanelItemViewItem, opt, p, w)
+    elif opt.state & QStyle.State_Selected:
+        p.fillRect(opt.rect, QColor(style.SELECT))
 
 
 class NavButton(QPushButton):
@@ -221,8 +287,14 @@ class NavButton(QPushButton):
         self.setIconSize(QSize(18, 18))
         self.setObjectName("nav")
         self.setCursor(Qt.PointingHandCursor)
-        self.setIcon(make_icon(icon, "#b4b4b4", 18))
+        self._kind = icon
         self._n = 0
+        self.toggled.connect(lambda *_: self.sync_icon())
+        self.sync_icon()
+
+    def sync_icon(self):
+        """선택한 메뉴의 아이콘만 포인트 색."""
+        self.setIcon(make_icon(self._kind, style.TINT if self.isChecked() else "#9d9da7", 18))
 
     def setText(self, t: str):
         super().setText("  " + t if t else "")       # 아이콘과 글자 사이 간격
@@ -242,16 +314,16 @@ class NavButton(QPushButton):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        f = p.font()
+        f = style.tabular(p.font())
         f.setPixelSize(11)
-        f.setBold(True)
+        f.setWeight(f.Weight.DemiBold)
         p.setFont(f)
         t = f"{self._n:,}"
-        w = max(20, p.fontMetrics().horizontalAdvance(t) + 12)
-        r = QRectF(self.width() - w - 10, (self.height() - 18) / 2, w, 18)
+        w = max(22, p.fontMetrics().horizontalAdvance(t) + 14)
+        r = QRectF(self.width() - w - 10, (self.height() - 20) / 2, w, 20)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(style.ACCENT))
-        p.drawRoundedRect(r, 9, 9)
+        p.drawRoundedRect(r, 10, 10)
         p.setPen(QColor(style.ON_ACCENT))
         p.drawText(r, Qt.AlignCenter, t)
 
@@ -278,7 +350,7 @@ class Bar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(4)
+        self.setFixedHeight(5)
         self._v = 0.0
         self.anim = QVariantAnimation(self)
         self.anim.setDuration(380)
@@ -305,11 +377,13 @@ class Bar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#333333"))
-        p.drawRoundedRect(QRectF(self.rect()), 2, 2)
+        h = float(self.height())
+        p.setBrush(QColor(style.GLASS_ON))
+        p.drawRoundedRect(QRectF(self.rect()), h / 2, h / 2)
         if self._v > 0:
-            p.setBrush(QColor(style.ACCENT))
-            p.drawRoundedRect(QRectF(0, 0, max(4.0, self.width() * self._v), 4), 2, 2)
+            fill = QRectF(0, 0, max(h, self.width() * self._v), h)
+            p.setBrush(bar_brush(fill))
+            p.drawRoundedRect(fill, h / 2, h / 2)
 
 
 class FadeIn:
@@ -361,7 +435,7 @@ LINE_ICONS = {
 
 
 # ---------------------------------------------------------------- 아이콘 (글꼴에 의존하지 않게 직접 그림)
-def make_icon(kind: str, color: str = "#c4c4c4", size: int = 16):
+def make_icon(kind: str, color: str = "#c2c2cc", size: int = 16):
     from PySide6.QtGui import QIcon, QPainterPath, QPixmap
     pm = QPixmap(size * 2, size * 2)   # 고해상도 화면 대응
     pm.setDevicePixelRatio(2.0)

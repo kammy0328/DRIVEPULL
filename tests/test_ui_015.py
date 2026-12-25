@@ -10,6 +10,7 @@ pytest.importorskip("PySide6.QtWidgets")
 from drivepull.engine import Task  # noqa: E402
 from drivepull.ui import style  # noqa: E402
 from drivepull.ui.row_actions import actions_for  # noqa: E402
+from drivepull.ui.widgets import DOT_ROLE  # noqa: E402
 
 
 def add(win, name, status, **kw):
@@ -44,7 +45,9 @@ def test_status_labels(win):
     assert label(win, kept) == "완료 · 압축 풂"
     assert label(win, bad) == "완료 · 압축 못 풂"
     assert label(win, plain) == "완료 · 검증됨"
-    assert win._dl_rows[bad.uid].foreground(5).color().name() == style.WARN.lower()
+    assert win._dl_rows[bad.uid].data(5, DOT_ROLE) == style.WARN          # 색은 앞의 점으로 알린다
+    assert win._dl_rows[plain.uid].data(5, DOT_ROLE) == style.OK
+    assert win._dl_rows[nas.uid].data(5, DOT_ROLE) == style.WARN
     assert "암호" in win._dl_rows[bad.uid].toolTip(5)
     assert "NAS" in win._dl_rows[nas.uid].toolTip(5)
     from drivepull.ui.widgets import PROGRESS_ROLE

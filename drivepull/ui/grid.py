@@ -94,8 +94,8 @@ def sort_value(it, key: str):
 class CardDelegate(QStyledItemDelegate):
     toggled = Signal(object)          # QTreeWidgetItem
     play = Signal(object)             # QTreeWidgetItem (영상)
-    META_H = 46
-    PAD = 6
+    META_H = 52
+    PAD = 7
 
     def __init__(self, grid: "ThumbGrid"):
         super().__init__(grid.view)
@@ -125,15 +125,17 @@ class CardDelegate(QStyledItemDelegate):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
-        # 카드 배경
-        p.setPen(QPen(QColor(style.ACCENT if selected else (style.LINE if hover else style.BORDER)),
-                      2 if selected else 1))
-        p.setBrush(QColor(style.PANEL))
-        p.drawRoundedRect(card, 10, 10)
+        # 카드: 유리판. 선택하면 포인트 색 테두리
+        from .glass import paint_glass
+        paint_glass(p, card, 14, level=1.5 if hover else 1.0, rim=1.3 if hover else 1.0)
+        if selected:
+            p.setPen(QPen(QColor(style.ACCENT_HI), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(card.adjusted(1, 1, -1, -1), 13, 13)
 
         # 썸네일 영역 (위쪽 모서리만 둥글게)
         cpath = QPainterPath()
-        cpath.addRoundedRect(card.adjusted(1, 1, -1, -1), 9, 9)
+        cpath.addRoundedRect(card.adjusted(1, 1, -1, -1), 13, 13)
         tpath = QPainterPath()
         tpath.addRect(th)
         p.setClipPath(cpath.intersected(tpath))
@@ -156,7 +158,7 @@ class CardDelegate(QStyledItemDelegate):
         else:
             f = QFont(p.font())
             f.setPixelSize(max(14, int(th.height() / 5)))
-            f.setBold(True)
+            f.setWeight(QFont.Weight.Bold)
             p.setFont(f)
             p.setPen(QColor(style.FAINT))
             if not is_video(it):      # 영상은 같은 자리에 재생 버튼이 오므로 글자를 겹치지 않음
@@ -167,9 +169,9 @@ class CardDelegate(QStyledItemDelegate):
             p.fillRect(th, QColor(0, 0, 0, 160))
 
         # 배지
-        small = QFont(p.font())
+        small = style.tabular(QFont(p.font()))
         small.setPixelSize(11)
-        small.setBold(True)
+        small.setWeight(QFont.Weight.DemiBold)
         p.setFont(small)
         if not it.is_folder and it.duration_ms:
             self._badge(p, fmt_dur(it.duration_ms), th.right() - 8, th.bottom() - 8, align_right=True)
@@ -179,8 +181,8 @@ class CardDelegate(QStyledItemDelegate):
             p.setBrush(QColor(style.ERR))
             fm = QFontMetrics(p.font())
             txt = "다운로드 불가"
-            r = QRectF(th.left() + 36, th.top() + 9, fm.horizontalAdvance(txt) + 12, 18)
-            p.drawRoundedRect(r, 5, 5)
+            r = QRectF(th.left() + 36, th.top() + 8, fm.horizontalAdvance(txt) + 14, 20)
+            p.drawRoundedRect(r, 10, 10)
             p.setPen(QColor("white"))
             p.drawText(r, Qt.AlignCenter, txt)
             p.restore()
@@ -189,11 +191,11 @@ class CardDelegate(QStyledItemDelegate):
             changed = it.received == "changed"
             fm = QFontMetrics(p.font())
             txt = "변경됨" if changed else "받음"
-            r = QRectF(th.left() + 36, th.top() + 9, fm.horizontalAdvance(txt) + 14, 18)
+            r = QRectF(th.left() + 36, th.top() + 8, fm.horizontalAdvance(txt) + 16, 20)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(style.WARN if changed else style.OK))
-            p.drawRoundedRect(r, 5, 5)
-            p.setPen(QColor(style.ON_ACCENT))
+            p.drawRoundedRect(r, 10, 10)
+            p.setPen(QColor("#06120c"))
             p.drawText(r, Qt.AlignCenter, txt)
         rb = res_badge(it.width, it.height)
         if rb:
@@ -208,18 +210,18 @@ class CardDelegate(QStyledItemDelegate):
 
         # 이름과 정보
         name_f = QFont(p.font())
-        name_f.setPixelSize(12)
-        name_f.setBold(True)
+        name_f.setPixelSize(13)
+        name_f.setWeight(QFont.Weight.DemiBold)
         p.setFont(name_f)
         p.setPen(QColor(style.TEXT if (state != Qt.Unchecked or it.is_folder) else style.MUTED))
-        tr = QRectF(card.left() + 10, th.bottom() + 6, card.width() - 20, 18)
+        tr = QRectF(card.left() + 12, th.bottom() + 8, card.width() - 24, 19)
         p.drawText(tr, Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetrics(name_f).elidedText(it.name, Qt.ElideMiddle, int(tr.width())))
-        meta_f = QFont(p.font())
-        meta_f.setPixelSize(11)
-        meta_f.setBold(False)
+        meta_f = style.tabular(QFont(p.font()))
+        meta_f.setPixelSize(12)
+        meta_f.setWeight(QFont.Weight.Normal)
         p.setFont(meta_f)
-        p.setPen(QColor(style.MUTED))
+        p.setPen(QColor(style.DIM))
         if it.is_folder:
             meta = self.grid.folder_meta(it)
         else:
@@ -233,12 +235,12 @@ class CardDelegate(QStyledItemDelegate):
     @staticmethod
     def _badge(p, text, x, y, align_right=True, top=False):
         fm = QFontMetrics(p.font())
-        w = fm.horizontalAdvance(text) + 12
-        h = 18
+        w = fm.horizontalAdvance(text) + 14
+        h = 20
         r = QRectF(x - w if align_right else x, y if top else y - h, w, h)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 175))
-        p.drawRoundedRect(r, 5, 5)
+        p.setBrush(QColor(0, 0, 0, 170))
+        p.drawRoundedRect(r, 10, 10)
         p.setPen(QColor("#ffffff"))
         p.drawText(r, Qt.AlignCenter, text)
 
@@ -267,9 +269,9 @@ class CardDelegate(QStyledItemDelegate):
             x = th.center().x() - w / 2
             y = th.center().y() - h / 2
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#5a5a5a"))
+        p.setBrush(QColor("#5c5c67"))
         p.drawRoundedRect(QRectF(x, y, w * 0.45, h * 0.3), 4, 4)
-        p.setBrush(QColor("#8a8a8a"))
+        p.setBrush(QColor("#9494a0"))
         p.drawRoundedRect(QRectF(x, y + h * 0.15, w, h * 0.85), 6, 6)
 
     @staticmethod
@@ -278,7 +280,7 @@ class CardDelegate(QStyledItemDelegate):
         if state == Qt.Checked:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(style.ACCENT))
-            p.drawRoundedRect(box, 5, 5)
+            p.drawRoundedRect(box, 6, 6)
             pen = QPen(QColor(style.ON_ACCENT), 2.2)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
@@ -290,13 +292,13 @@ class CardDelegate(QStyledItemDelegate):
             p.drawPath(path)
         elif state == Qt.PartiallyChecked:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#4a4a4a"))
-            p.drawRoundedRect(box, 5, 5)
+            p.setBrush(QColor("#4a4a52"))
+            p.drawRoundedRect(box, 6, 6)
             p.setBrush(QColor("white"))
             p.drawRoundedRect(QRectF(box.left() + 5, box.center().y() - 1.2, box.width() - 10, 2.4), 1, 1)
         else:
             p.setBrush(QColor(0, 0, 0, 120))
-            p.drawRoundedRect(box, 5, 5)
+            p.drawRoundedRect(box, 6, 6)
 
     def editorEvent(self, ev, model, opt, idx):
         if ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
@@ -366,7 +368,7 @@ class ThumbGrid(QWidget):
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.view.verticalScrollBar().setSingleStep(24)
         self.view.setStyleSheet(
-            f"QListWidget {{ background: {style.BG}; border: none; }}"
+            "QListWidget { background: transparent; border: none; }"
             "QListWidget::item, QListWidget::item:selected, QListWidget::item:hover "
             "{ background: transparent; border: none; }")
         self.delegate = CardDelegate(self)
@@ -527,7 +529,7 @@ class ThumbGrid(QWidget):
             b.setObjectName("ghost")
             b.setCursor(Qt.PointingHandCursor)
             if i == len(chain) - 1:
-                b.setStyleSheet(f"color: {style.TEXT}; font-weight: 700;")
+                b.setStyleSheet(f"color: {style.TEXT}; font-weight: 600;")
             b.clicked.connect(lambda _=False, x=q: self.open_folder(x))
             self.crumbs.addWidget(b)
 

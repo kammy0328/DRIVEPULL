@@ -84,7 +84,8 @@ class PlayerDialog(QDialog):
         ol.addWidget(self.spin)
         ol.addWidget(self.buf_lbl)
         ol.addWidget(self.web_btn)
-        self.overlay.setStyleSheet("#ovl { background: rgba(28,28,28,238); border: 1px solid #3a3a3a; border-radius: 10px; }")
+        self.overlay.setStyleSheet(f"#ovl {{ background: rgba(23,23,26,240); border: 1px solid {style.SURFACE_LINE}; "
+                                   "border-radius: 14px; }")
         self.overlay.hide()
 
         bar = QWidget()
@@ -114,7 +115,7 @@ class PlayerDialog(QDialog):
         row.addWidget(self.time_lbl)
         row.addSpacing(12)
         self.name_lbl = QLabel("")
-        self.name_lbl.setStyleSheet("font-weight: 700;")
+        self.name_lbl.setStyleSheet("font-weight: 600;")
         row.addWidget(self.name_lbl, 1)
         self.info_lbl = QLabel("")
         self.info_lbl.setStyleSheet(f"color: {style.MUTED};")

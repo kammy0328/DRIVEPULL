@@ -6,11 +6,11 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QToolTip
+from PySide6.QtWidgets import QStyledItemDelegate, QToolTip
 
 from ..engine import PARKED, UNFINISHED
 from . import style
-from .widgets import STATUS_ROLE, UID_ROLE, make_icon
+from .widgets import STATUS_ROLE, UID_ROLE, item_bg, make_icon
 
 SLOT_W, SLOT_H, PAD, GAP, ICON = 28, 26, 4, 2, 16
 OPEN = ("downloading", "starting", "verifying", "moving", "queued") + PARKED
@@ -102,8 +102,7 @@ class RowActions(QStyledItemDelegate):
         return False
 
     def paint(self, p: QPainter, opt, idx):
-        if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor(style.SELECT))
+        item_bg(p, opt)
         uid = idx.siblingAtColumn(0).data(UID_ROLE)
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
@@ -113,8 +112,8 @@ class RowActions(QStyledItemDelegate):
             r = self._rect(opt.rect, slot)
             if self.hover == (uid, slot):
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(style.PANEL if self.pressed == (uid, slot) else "#3a3a3a"))
-                p.drawRoundedRect(QRectF(r), 6, 6)
+                p.setBrush(QColor(style.GLASS if self.pressed == (uid, slot) else style.GLASS_ON))
+                p.drawRoundedRect(QRectF(r), 8, 8)
             icon = self.icons.get(a[1])
             if icon is None:
                 icon = self.icons[a[1]] = make_icon(a[1])

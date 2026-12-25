@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton, QS
 
 from . import style
 from .columns import Columns
-from .widgets import make_icon
+from .glass import EmptyState, Panel
+from .widgets import DOT_ROLE, NumDelegate, StatusDelegate, make_icon
 
 UID = Qt.UserRole + 1
 
@@ -99,13 +100,14 @@ class WatchPage(QWidget):
         self.tree.setUniformRowHeights(True)
         self.tree.setHeaderLabels(["이름", "상태", "마지막 확인", "받은 새 파일", "저장 위치", ""])
         self.tree.headerItem().setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
-        self.cols = Columns(self.tree, "watch2", settings, {0: 300, 1: 170, 2: 100, 3: 100, 4: 200, 5: 104},
+        self.cols = Columns(self.tree, "watch3", settings, {0: 290, 1: 190, 2: 100, 3: 100, 4: 190, 5: 104},
                             fixed=(5,), fill_col=0)
+        self.tree.setItemDelegateForColumn(1, StatusDelegate(self.tree))
+        for col in (2, 3):
+            self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self._open)
-        v.addWidget(self.tree, 1)
-        self.empty = QLabel("아직 감시하는 링크가 없어요\n링크를 불러온 뒤 목록 위의 '감시 등록'을 누르세요")
-        self.empty.setObjectName("muted")
-        self.empty.setAlignment(Qt.AlignCenter)
+        v.addWidget(Panel(self.tree), 1)
+        self.empty = EmptyState("watch", "아직 감시하는 링크가 없어요\n링크를 불러온 뒤 목록 위의 '감시 등록'을 누르세요")
         v.addWidget(self.empty, 1)
         self.timer = QTimer(self, interval=1000, timeout=self.refresh)
         self.refresh()
@@ -144,18 +146,19 @@ class WatchPage(QWidget):
                 acts.clicked.connect(self._action)
                 self.tree.setItemWidget(q, 5, acts)
             if w.uid in self.w.checking:
-                text, color = "확인 중", style.TEXT
+                text, color, dot = "확인 중", style.TEXT, style.TINT
             elif w.paused:
-                text, color = "멈춤", style.MUTED
+                text, color, dot = "멈춤", style.MUTED, style.FAINT
             elif w.last_error:
-                text, color = f"확인 실패: {w.last_error}", style.ERR
+                text, color, dot = f"확인 실패: {w.last_error}", style.ERR, style.ERR
             elif w.last_new:
-                text, color = f"새 파일 {w.last_new:,}개 받기 시작", style.OK
+                text, color, dot = f"새 파일 {w.last_new:,}개 받기 시작", style.TEXT, style.OK
             else:
-                text, color = "새 파일 없음" if w.last_check else "곧 확인", style.TEXT
+                text, color, dot = ("새 파일 없음" if w.last_check else "곧 확인"), style.MUTED, style.OK
             q.setText(1, text)
             q.setToolTip(1, w.last_error)
             q.setForeground(1, QColor(color))
+            q.setData(1, DOT_ROLE, dot)
             q.setText(2, ago(w.last_check))
             q.setText(3, f"{w.total_new:,}개" if w.total_new else "-")
             a = self.tree.itemWidget(q, 5)

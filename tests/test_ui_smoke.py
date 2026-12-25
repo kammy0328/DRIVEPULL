@@ -43,12 +43,23 @@ def test_page_not_dimmed(monkeypatch):
     f.anim.stop()
 
 
-def test_ui_colors_are_neutral():
-    """상태색(완료·대기·오류)을 뺀 UI 색은 무채색 (색보정 화면 옆에서 눈에 색을 더하지 않게)."""
+def _spread(color: str) -> int:
+    rgb = [int(color[-6:][i:i + 2], 16) for i in (0, 2, 4)]
+    return max(rgb) - min(rgb)
+
+
+def test_ui_base_colors_stay_near_neutral():
+    """바탕·글자·유리판은 무채색에 가깝게 두고, 색은 포인트 색과 상태색(완료·대기·오류)에만 쓴다.
+    '실버'를 고르면 포인트 색까지 무채색이라 색보정 화면 옆에서도 눈에 색을 더하지 않는다."""
     from drivepull.ui import style
+    colored = ("OK", "WARN", "ERR", "ACCENT", "ACCENT_HI", "TINT", "ON_ACCENT", "SELECT", "GLOW")
     for k, v in vars(style).items():
-        if k.isupper() and isinstance(v, str) and v.startswith("#") and k not in ("OK", "WARN", "ERR"):
-            assert v[1:3] == v[3:5] == v[5:7], (k, v)
+        if k.isupper() and isinstance(v, str) and v.startswith("#") and k not in colored:
+            assert _spread(v) <= 10, (k, v)
+    for c in style.ACCENTS["silver"][1:]:
+        assert _spread(c) <= 8, c
+    for key, (name, fill, hi, tint, on) in style.ACCENTS.items():
+        assert name and all(len(c) == 7 and c.startswith("#") for c in (fill, hi, tint, on)), key
 
 
 def _tree(rid="r"):

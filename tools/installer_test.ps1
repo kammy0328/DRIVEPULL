@@ -44,6 +44,7 @@ Remove-Item Env:QT_QPA_PLATFORM
 
 Need ((Run $exe @("--selftest-taskbar")) -eq 0) "taskbar progress works"
 Need ((Run $exe @("--selftest-unzip", "`"$env:TEMP\dp_unzip_test`"")) -eq 0) "installed exe unpacks zip"
+Need ((Run $exe @("--selftest-ui", "`"$env:TEMP\dp_ui_test`"")) -eq 0) "installed exe has its font and draws the window"
 $a = Start-Process $exe -PassThru; Start-Sleep 10
 Need (-not $a.HasExited) "app starts"
 $logFile = "$env:APPDATA\DRIVEPULL\drivepull.log"

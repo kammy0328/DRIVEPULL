@@ -73,11 +73,8 @@ class TabLine(QWidget):
         self.lower()
 
     def paintEvent(self, _):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(style.PANEL2))
-        p.drawRoundedRect(self.rect(), 8, 8)
+        from .glass import paint_glass
+        paint_glass(QPainter(self), self.rect(), 12, level=1.35, rim=1.0)
 
 
 class Toast(QFrame):
@@ -191,14 +188,14 @@ class DropOverlay(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setOpacity(self._v)
-        p.fillRect(self.rect(), QColor(22, 22, 22, 225))
+        p.fillRect(self.rect(), QColor(7, 7, 8, 246))
         m = int(26 - 8 * self._v)
-        p.setPen(QPen(QColor(style.MUTED), 1.5, Qt.DashLine))
+        p.setPen(QPen(QColor(style.TINT), 1.5, Qt.DashLine))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(self.rect().adjusted(m, m, -m, -m), 14, 14)
         f = p.font()
-        f.setPixelSize(18)
-        f.setBold(True)
+        f.setPixelSize(20)
+        f.setWeight(f.Weight.DemiBold)
         p.setFont(f)
         p.setPen(QColor(style.TEXT))
         p.drawText(self.rect(), Qt.AlignCenter, "여기에 놓으면 목록을 불러와요")

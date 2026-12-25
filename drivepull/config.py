@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.16.0"
 
 
 def app_dir() -> Path:
@@ -57,6 +57,7 @@ class Settings:
     nas_confirm: bool = True         # NAS 에 바로 받을 때 NAS 에 적힌 걸 확인한 곳까지만 진행 상태로 기록 (설정 화면에는 없음)
     unzip: bool = True               # 다 받은 zip 은 압축 풀기
     unzip_delete: bool = True        # 다 풀고 푼 파일을 확인한 뒤 zip 파일 삭제
+    accent: str = "blue"             # 포인트 색: blue | violet | mint | orange | silver
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""
