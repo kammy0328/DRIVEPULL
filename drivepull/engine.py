@@ -21,6 +21,8 @@ from typing import Callable, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
+from .log import log
+
 CHUNK = 1 << 20            # 1 MiB 단위로 읽기
 MIN_SPLIT = 4 << 20        # 구간을 나눌 최소 크기
 MAX_RETRY = 10
@@ -31,6 +33,8 @@ TUNE_GAIN = 1.08           # 연결을 늘렸을 때 이만큼(8%) 이상 빨라
 TUNE_SETTLE = 1.5          # 새 연결이 첫 데이터를 받기까지 기다린 뒤 재기 시작(구글 응답 ~1초)
 TUNE_FAST = 1.4            # 늘렸을 때 이만큼(40%) 이상 빨라지면 다음엔 두 배로 늘림
 PART_SUFFIX = ".drivepull"
+NET_WAITS = (20, 40, 60, 120, 300)   # 연결이 끊겼을 때 다시 시도하기까지 기다리는 시간(초)
+PER_CONN_RATE = 2 << 20    # 속도 제한 중에는 연결 하나가 최소 이만큼(초당 2MB)은 받도록 연결 수를 줄임
 
 
 # ---------------------------------------------------------------- errors
@@ -40,6 +44,40 @@ class DownloadError(Exception):
 
 class QuotaExceeded(DownloadError):
     """구글의 다운로드 할당량 초과."""
+
+
+class NetworkError(DownloadError):
+    """인터넷이 끊기는 등 잠시 뒤 다시 하면 되는 오류. 받은 부분은 두고 자동으로 다시 시도한다."""
+
+
+def is_network_error(e: BaseException) -> bool:
+    if isinstance(e, (NetworkError, TransientError, requests.RequestException)):
+        return True
+    # 로그인 토큰을 새로 받으려다 인터넷이 없어서 실패한 경우
+    return type(e).__name__ == "TransportError" and (type(e).__module__ or "").startswith("google.auth")
+
+
+class RateLimiter:
+    """전체 다운로드 속도 제한. 모든 연결이 같이 쓴다. rate() 가 0 이면 제한 없음."""
+
+    BURST = 0.3     # 이만큼(초)은 모아서 한 번에 받아도 됨
+
+    def __init__(self, rate: Callable[[], float]):
+        self.rate = rate
+        self.lock = threading.Lock()
+        self.next = 0.0
+
+    def take(self, n: int, stop: threading.Event) -> None:
+        rate = self.rate()
+        if rate <= 0 or n <= 0:
+            return
+        with self.lock:
+            now = time.monotonic()
+            at = max(self.next, now - self.BURST)
+            self.next = at + n / rate
+            wait = at - now
+        if wait > 0:
+            stop.wait(min(wait, 30.0))
 
 
 class TransientError(Exception):
@@ -210,6 +248,17 @@ def make_session() -> requests.Session:
     return s
 
 
+def human_size(n) -> str:
+    if n is None:
+        return "크기 모름"
+    n = float(n)
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return f"{n:.0f} {u}" if u in ("B", "KB") else f"{n:.1f} {u}"
+        n /= 1024
+    return ""
+
+
 def unique_path(path: str) -> str:
     if not os.path.exists(fs_path(path)):
         return path
@@ -249,9 +298,11 @@ STATUS_LABEL = {
     "skipped": "이미 있음",
     "error": "오류",
     "waiting": "구글 제한 대기",
+    "offline": "연결 끊김",
     "canceled": "취소됨",
 }
-UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "error", "waiting")
+UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "error", "waiting", "offline")
+PARKED = ("waiting", "offline")      # 정해진 시각에 자동으로 다시 시도하는 상태
 LIMIT_WAITS = (10, 30, 60, 120)   # 구글 제한 시 재시도 대기(분)
 
 
@@ -269,13 +320,17 @@ class Task:
     note: str = ""
     retry_at: float = 0.0     # 구글 제한 대기 후 자동 재시도 시각 (epoch)
     limit_hits: int = 0
+    net_hits: int = 0         # 연결 끊김으로 연달아 멈춘 횟수
+    net_mark: int = 0         # 그때 받아둔 양 (그 뒤로 더 받았으면 횟수를 처음부터)
+    verified: bool = False    # 다 받은 뒤 드라이브의 MD5 와 맞는지 확인함
     # 런타임 전용
     speed: float = 0.0
     connections: int = 0
     verify_bytes: int = 0
+    was_active: bool = False  # 지난번 앱이 꺼질 때 받는 중이었음 (다시 켜면 이어받기)
 
     PERSIST = ("name", "dest", "source", "size", "md5", "uid", "status",
-               "done_bytes", "error", "note", "retry_at", "limit_hits")
+               "done_bytes", "error", "note", "retry_at", "limit_hits", "net_hits", "net_mark", "verified")
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.PERSIST}
@@ -283,8 +338,9 @@ class Task:
     @classmethod
     def from_dict(cls, d: dict) -> "Task":
         t = cls(**{k: d[k] for k in cls.PERSIST if k in d})
-        if t.status in ("downloading", "starting", "verifying"):
+        if t.status in ("downloading", "starting", "verifying", "queued", "offline"):
             t.status = "paused"
+            t.was_active = True
         return t
 
     @property
@@ -314,7 +370,7 @@ class _Seg:
 class SegmentedDownload:
     def __init__(self, task: Task, source, connections: int, stop: threading.Event,
                  status_cb: Callable[[str], None] | None = None,
-                 auto: bool = False, start: int | None = None):
+                 auto: bool = False, start: int | None = None, limiter: RateLimiter | None = None):
         self.task = task
         self.source = source
         self.connections = max(1, min(connections, getattr(source, "max_connections", connections)))
@@ -325,6 +381,10 @@ class SegmentedDownload:
             self.connections = HDD_MAX_CONNS
             task.note = f"HDD 감지: 연결 {HDD_MAX_CONNS}개로 제한"
         self.auto = auto
+        self.limiter = limiter
+        self._cap_seen = self.connections
+        # 연결이 끊겨서 다시 시도하는 중이면 오래 붙잡지 않고 바로 "연결 끊김"으로 돌아감
+        self.max_retry = MAX_RETRY if not task.net_hits else 3
         self.target = min(self.connections, max(1, start or AUTO_START)) if auto else self.connections
         self.best_target = self.target
         self.throttled = 0          # 429·요청 제한 응답 횟수
@@ -425,13 +485,21 @@ class SegmentedDownload:
 
     def _should_retire(self) -> bool:
         """자동 조절로 목표 연결 수가 줄면 남는 연결은 지금 구간을 반납하고 빠진다."""
-        if not self.auto:
+        cap = self._conn_cap()
+        if not self.auto and cap >= self.connections:
             return False
         with self.lock:
-            if self.active_workers - self._retiring > self.target:
+            if self.active_workers - self._retiring > min(self.target, cap):
                 self._retiring += 1
                 return True
         return False
+
+    def _conn_cap(self) -> int:
+        """지금 쓸 수 있는 최대 연결 수. 속도 제한이 걸려 있으면 연결마다 쉬는 시간이 길어지지 않게 줄인다."""
+        rate = self.limiter.rate() if self.limiter is not None else 0
+        if rate <= 0:
+            return self.connections
+        return max(1, min(self.connections, int(rate // PER_CONN_RATE)))
 
     def _fetch(self, seg: _Seg, sess: requests.Session, fh) -> bool:
         """구간을 받는다. 연결을 줄여야 해서 중간에 빠지면 True."""
@@ -471,6 +539,8 @@ class SegmentedDownload:
                                 seg.pos = min(seg.pos + len(data), seg.end + 1) if seg.pos == pos else seg.pos
                                 self.counter += len(data)
                             attempt = 0
+                            if self.limiter is not None:
+                                self.limiter.take(len(data), self.stop)
                     finally:
                         resp.close()
                 except DownloadError as e:
@@ -486,8 +556,10 @@ class SegmentedDownload:
                         with self.lock:
                             self.throttled += 1
                     attempt += 1
-                    if attempt > MAX_RETRY:
-                        self._fail(DownloadError(f"재시도 한도 초과: {e}"))
+                    if attempt > self.max_retry:
+                        disk = isinstance(e, OSError) and not isinstance(e, requests.RequestException)
+                        self._fail(DownloadError(f"저장 위치에 쓸 수 없습니다: {e}") if disk
+                                   else NetworkError(f"연결이 끊겼습니다: {e}"))
                         return False
                     wait = getattr(e, "wait", None) or min(30.0, 1.5 ** attempt) + random.random()
                     self.stop.wait(wait)
@@ -551,6 +623,8 @@ class SegmentedDownload:
                             fh.write(chunk)
                             self._single_done += len(chunk)
                             self.counter += len(chunk)
+                            if self.limiter is not None:
+                                self.limiter.take(len(chunk), self.stop)
                 finally:
                     resp.close()
                 self.size = self._single_done
@@ -560,7 +634,7 @@ class SegmentedDownload:
             except (TransientError, requests.RequestException) as e:
                 attempt += 1
                 if attempt > MAX_RETRY:
-                    raise DownloadError(f"재시도 한도 초과: {e}")
+                    raise NetworkError(f"연결이 끊겼습니다: {e}")
                 self._single_done = 0
                 if self.stop.wait(min(30.0, 1.5 ** attempt)):
                     return False
@@ -640,7 +714,8 @@ class SegmentedDownload:
 
         self.status_cb("downloading")
         workers: list[threading.Thread] = []
-        self._spawn(workers, self.target)
+        self._cap_seen = self._conn_cap()
+        self._spawn(workers, min(self.target, self._cap_seen))
         last_save = time.monotonic()
         while any(w.is_alive() for w in workers):
             alive = [w for w in workers if w.is_alive()]
@@ -648,6 +723,8 @@ class SegmentedDownload:
             now = time.monotonic()
             if self.auto and not self._halted():
                 self._tune(now, workers)
+            elif not self._halted():
+                self._follow_cap(workers)
             if now - last_save >= STATE_SAVE_INTERVAL:
                 self._save_state()
                 last_save = now
@@ -668,6 +745,13 @@ class SegmentedDownload:
             w = threading.Thread(target=self._worker, daemon=True)
             w.start()
             workers.append(w)
+
+    def _follow_cap(self, workers: list) -> None:
+        """연결 수 고정 모드: 속도 제한이 풀리거나 올라가면 줄였던 연결을 다시 늘린다."""
+        cap = self._conn_cap()
+        if cap > self._cap_seen:
+            self._spawn(workers, cap - self._cap_seen)
+        self._cap_seen = cap
 
     def _remaining(self) -> int:
         with self.lock:
@@ -717,7 +801,10 @@ class SegmentedDownload:
             self._best_rate = max(self._best_rate, rate)
             self.best_target = self.target
         possible = max(1, self._remaining() // self.min_split)
-        cap = min(self.connections, possible)
+        cap = min(self._conn_cap(), possible)
+        if self.target > self._conn_cap():
+            self.target = self._conn_cap()      # 속도 제한이 걸림: 남는 연결은 알아서 빠짐
+            self._tune_probe = None
         if now >= self._plateau_until and self.target < cap and self.active_workers >= self.target:
             step = self.target if self._fast else (2 if self.target < 8 else 4)
             self._tune_probe = (self.target, rate)
@@ -738,7 +825,7 @@ class SegmentedDownload:
             except (TransientError, requests.RequestException) as e:
                 attempt += 1
                 if attempt > 5:
-                    raise DownloadError(f"연결 실패: {e}")
+                    raise NetworkError(f"연결이 끊겼습니다: {e}")
                 if self.stop.wait(min(20.0, 2 ** attempt)):
                     return None
 
@@ -760,6 +847,7 @@ class SegmentedDownload:
                         pass
                 self._clear_state()
                 raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
+            t.verified = True
         if sys.platform == "win32":
             try:
                 with open(fs_path(t.part_path), "r+b") as f:
@@ -791,6 +879,10 @@ class DownloadManager:
         self._running: dict[str, tuple[threading.Thread, threading.Event, list]] = {}
         self._want: dict[str, str] = {}
         self.learned: int | None = None   # 자동 조절로 찾은 연결 수 (다음 파일 시작값)
+        self.hold = False                 # True 인 동안은 새로 시작하지 않음 (앱 시작 직후 로그인 확인 전)
+        self.interrupted: list[str] = []  # 지난번 앱이 꺼질 때 받는 중이던 작업
+        self._urgent: set[str] = set()    # 먼저 받기: 동시 받기 수와 상관없이 바로 시작
+        self.limiter = RateLimiter(lambda: max(0, int(getattr(self.settings, "speed_limit_mb", 0) or 0)) * 1e6)
         self._quit = threading.Event()
         self._wake = threading.Event()
         self._dirty = False
@@ -825,15 +917,16 @@ class DownloadManager:
                 if uid in self._running:
                     self._want[uid] = "pause"
                     self._running[uid][1].set()
-                elif t.status in ("queued", "waiting"):
+                elif t.status in ("queued",) + PARKED:
                     t.status = "paused"
+                self._urgent.discard(uid)
             self._dirty = True
 
     def resume(self, uids) -> None:
         with self.lock:
             for uid in uids:
                 t = self.get(uid)
-                if t and t.status in ("paused", "error", "waiting", "canceled"):
+                if t and t.status in ("paused", "error", "canceled") + PARKED:
                     if t.status == "canceled":
                         t.done_bytes = 0
                     t.status = "queued"
@@ -844,6 +937,19 @@ class DownloadManager:
 
     def retry(self, uids) -> None:
         self.resume(uids)
+
+    def prioritize(self, uids) -> None:
+        """먼저 받기: 대기열 맨 앞으로 옮기고, 동시에 받는 파일 수가 찼어도 바로 시작한다."""
+        with self.lock:
+            picked = [t for u in uids if (t := self.get(u)) and t.status in UNFINISHED]
+            if not picked:
+                return
+            self.resume([t.uid for t in picked])
+            ids = {t.uid for t in picked}
+            self.tasks = picked + [t for t in self.tasks if t.uid not in ids]
+            self._urgent.update(t.uid for t in picked if t.status == "queued")
+            self._dirty = True
+        self._wake.set()
 
     def remove(self, uids, delete_partial: bool = True) -> None:
         uids = list(uids)
@@ -921,11 +1027,12 @@ class DownloadManager:
 
     def pause_all(self) -> None:
         with self.lock:
-            self.pause([t.uid for t in self.tasks if t.status in ("queued", "downloading", "starting", "verifying")])
+            self.pause([t.uid for t in self.tasks
+                        if t.status in ("queued", "downloading", "starting", "verifying") + PARKED])
 
     def resume_all(self) -> None:
         with self.lock:
-            self.resume([t.uid for t in self.tasks if t.status in ("paused", "error", "waiting")])
+            self.resume([t.uid for t in self.tasks if t.status in ("paused", "error") + PARKED])
 
     def snapshot(self) -> list[Task]:
         with self.lock:
@@ -980,9 +1087,11 @@ class DownloadManager:
                     t = Task.from_dict(d)
                 except TypeError:
                     continue
-                if t.status == "queued":
-                    t.status = "paused"
+                if t.was_active:
+                    self.interrupted.append(t.uid)
                 self.tasks.append(t)
+        if self.tasks:
+            log.info("이전 목록 %d개 (받는 중이던 것 %d개)", len(self.tasks), len(self.interrupted))
 
     # ---- 스케줄러
     def _loop(self) -> None:
@@ -997,11 +1106,16 @@ class DownloadManager:
             with self.lock:
                 wall = time.time()
                 for t in self.tasks:
-                    if t.status == "waiting" and t.retry_at and wall >= t.retry_at:
+                    if t.status in PARKED and t.retry_at and wall >= t.retry_at and not self.hold:
                         t.status = "queued"
                         t.retry_at = 0.0
                         self._dirty = True
-                limit = max(1, int(self.settings.concurrent_files))
+                limit = max(1, int(self.settings.concurrent_files)) if not self.hold else 0
+                for t in self.tasks if self._urgent and not self.hold else ():
+                    if t.uid in self._urgent and t.status == "queued" and t.uid not in self._running:
+                        self._start(t)
+                if self._urgent:
+                    self._urgent &= {t.uid for t in self.tasks if t.status == "queued"}
 
                 def busy() -> int:
                     # MD5 검증 중인 파일은 다운로드 칸을 차지하지 않음 → 검증하는 동안 다음 파일 시작
@@ -1036,6 +1150,9 @@ class DownloadManager:
         holder: list = [None, 0]
         t.status = "starting"
         t.error = ""
+        t.verified = False
+        self._urgent.discard(t.uid)
+        log.info("시작: %s (%s) → %s", t.name, human_size(t.size), t.dest)
         th = threading.Thread(target=self._run_task, args=(t, stop, holder), daemon=True)
         self._running[t.uid] = (th, stop, holder)
         th.start()
@@ -1047,13 +1164,15 @@ class DownloadManager:
         result: Optional[bool] = None
         err: Optional[BaseException] = None
         limited: Optional[BaseException] = None
+        began, got0 = time.monotonic(), t.done_bytes
+        dl = None
         try:
             src = self.source_factory(t)
             t.source["verify"] = bool(self.settings.verify_md5)
             while True:
                 auto = bool(getattr(self.settings, "auto_connections", False))
                 dl = SegmentedDownload(t, src, int(self.settings.connections_per_file), stop, set_status,
-                                       auto=auto, start=self.learned)
+                                       auto=auto, start=self.learned, limiter=self.limiter)
                 dl.manager_wake = self._wake.set
                 dl.space_check = self._space_check
                 holder[0] = dl
@@ -1072,6 +1191,7 @@ class DownloadManager:
                         if new_src is not None:
                             t.status = "starting"
                             t.note = "구글 제한 → 내 드라이브 사본으로 받는 중"
+                            log.info("구글 제한, 내 드라이브 사본으로 받음: %s", t.name)
                             src = new_src
                             continue
                     limited = qe
@@ -1083,7 +1203,10 @@ class DownloadManager:
                     self.learned = max(AUTO_START, dl.best_target)
         except BaseException as e:  # noqa: BLE001
             err = e
+            if dl is not None:
+                t.done_bytes = max(t.done_bytes, dl.done_bytes())
         finally:
+            took = max(0.001, time.monotonic() - began)
             with self.lock:
                 want = self._want.pop(t.uid, None)
                 self._running.pop(t.uid, None)
@@ -1108,14 +1231,34 @@ class DownloadManager:
                     t.error = str(limited)
                     if not t.note:
                         t.note = "구글 로그인하면 내 드라이브 사본으로 기다리지 않고 받을 수 있음"
+                    log.warning("구글 제한, %d분 뒤 다시: %s (%s)", wait_min, t.name, limited)
+                elif err is not None and is_network_error(err) and want != "pause":
+                    # 인터넷이 끊김: 받은 부분은 그대로 두고 잠시 뒤 자동으로 이어받기
+                    if t.done_bytes > t.net_mark:
+                        t.net_hits = 0          # 지난번보다 더 받았으면 다시 짧은 간격부터
+                    wait = NET_WAITS[min(t.net_hits, len(NET_WAITS) - 1)]
+                    t.net_hits += 1
+                    t.net_mark = t.done_bytes
+                    t.status = "offline"
+                    t.retry_at = time.time() + wait
+                    t.error = str(err) or err.__class__.__name__
+                    log.warning("연결 끊김, %d초 뒤 다시 (%d번째): %s (%s)", wait, t.net_hits, t.name, t.error)
                 elif err is not None and not (want == "pause" and stop.is_set()):
                     t.status = "error"
                     t.error = str(err) or err.__class__.__name__
+                    log.error("오류: %s (%s)", t.name, t.error,
+                              exc_info=None if isinstance(err, DownloadError) else err)
                 elif result:
                     t.limit_hits = 0
+                    t.net_hits = t.net_mark = 0
                     t.status = "skipped" if getattr(holder[0], "skipped", False) else "done"
                     if t.size is not None:
                         t.done_bytes = t.size
+                    got = max(0, (t.size or 0) - got0)
+                    log.info("%s: %s (%s, %.0f초, 평균 %s/s, 연결 %s개%s)",
+                             "이미 있음" if t.status == "skipped" else "완료", t.name, human_size(t.size), took,
+                             human_size(got / took), getattr(dl, "best_target", "?"),
+                             ", 검증됨" if t.verified else ", 검증 안 됨")
                 else:
                     t.status = "paused"
                 self._dirty = True

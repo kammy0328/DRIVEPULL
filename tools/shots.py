@@ -30,6 +30,12 @@ print("font:", QFontInfo(font).family(), app.platformName())
 G = 1 << 30
 s = Settings.load()
 s.check_updates = False
+now = int(time.time())
+s.extra["recent_links"] = [
+    {"name": "1113_전곡_스탭 전달용", "url": "https://drive.google.com/drive/folders/r", "n": 5, "at": now - 7200},
+    {"name": "2612_OMAKASE_촬영본_A캠", "url": "https://drive.google.com/drive/folders/a", "n": 148, "at": now - 86400 * 2},
+    {"name": "ILLIT_POP_MV_클린본 전달", "url": "https://drive.google.com/drive/folders/b", "n": 12, "at": now - 86400 * 9},
+]
 svc = Service(s)
 svc.manager._quit.set()
 names = ["A001_C001_1106.mov", "A001_C002_1106.mov", "퍼포먼스_최종 확인본.mov", "업로드 가능_티저_15s.mp4", "비하인드_스틸.zip"]
@@ -40,7 +46,12 @@ files[4].width = files[4].height = files[4].duration_ms = 0
 root = DriveItem(id="r", name="1113_전곡_스탭 전달용", is_folder=True, children=[
     DriveItem(id="d", name="업로드 가능_티저", is_folder=True, modified="2026-11-12", children=files[3:]), *files[:3]])
 for f in files[:2]:
-    svc.history.record(Task(name=f.name, dest=f.name, source={"id": f.id}, size=f.size))
+    svc.history.record(Task(name=f.name, dest="D:\\2612_촬영본\\1113_전곡_스탭_전달용\\" + f.name,
+                            source={"id": f.id}, size=f.size))
+for i in range(6):
+    svc.history.record(Task(name=f"B00{i + 1}_C01{i}_1201.mov", dest=f"Y:\\2612_OMAKASE\\A캠\\B00{i + 1}_C01{i}_1201.mov",
+                            source={"id": f"h{i}"}, size=(i + 2) * 3 * G))
+    svc.history.data[f"h{i}"]["at"] = now - 86400 * (i + 1) - i * 977
 svc.history.data["f1"]["size"] = 1
 w = MainWindow(svc, s)
 w.resize(1240, 720)
@@ -83,9 +94,12 @@ w.toast.hide()
 w._set_view(1)
 shot("2c_grid")
 w._set_view(0)
-for i, (st, done) in enumerate((("downloading", .4), ("paused", .3), ("done", 1), ("error", .2), ("queued", 0))):
+rows = (("downloading", .4), ("offline", .3), ("done", 1), ("done", 1), ("error", .2), ("queued", 0), ("paused", .6))
+names += ["B001_C010_1201.mov", "B002_C011_1201.mov"]
+for i, (st, done) in enumerate(rows):
     t = Task(name=names[i], dest=names[i], source={"id": str(i)}, size=9 * G)
     t.status, t.done_bytes = st, int(9 * G * done)
+    t.verified, t.retry_at = i == 2, time.time() + 41
     t.speed, t.connections, t.error = (1.1e8, 16, "") if st == "downloading" else (0, 0, "디스크 공간 부족")
     svc.manager.tasks.append(t)
 w._switch_page(1)
@@ -94,6 +108,13 @@ shot("3_download")
 svc.watcher.add("1113_전곡_스탭 전달용", [DriveLink("folder", "r")], w.save_dir, True, True, root, False)
 w._switch_page(2)
 shot("4_watch")
+w._switch_page(3)
+shot("4b_history")
+s.speed_limit_mb = 30
+w._show_limit()
+w._switch_page(1)
+w._refresh_downloads()
+shot("3b_download_limit")
 d = SettingsDialog(s, w)
 d.show()
 shot("5_settings", d)

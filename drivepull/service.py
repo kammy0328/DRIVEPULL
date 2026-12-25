@@ -13,6 +13,7 @@ from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
 from .disk import shortage
 from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, list_link
 from .engine import UNFINISHED, DownloadError, DownloadManager, Task
+from .log import log
 from .store import CopyRegistry, History
 from .watch import Watcher
 
@@ -52,10 +53,22 @@ class Service:
             return PublicSource(s["id"], s.get("rk", ""))
         if mode == "public" and self.api().usable and not s.get("export"):
             # 로그인했으면 더 안정적인 API 방식 사용
+            self._fill_md5(t)
             return ApiSource(self.api(), s["id"], s.get("rk", ""))
         if mode == "public":
             return PublicSource(s["id"], s.get("rk", ""))
         return ApiSource(self.api(), s["id"], s.get("rk", ""), s.get("export"))
+
+    def _fill_md5(self, t: Task) -> None:
+        """로그인 없이 불러온 목록에는 검사값이 없다. 지금은 로그인돼 있으면 받아 와서 다 받은 뒤 손상 검사를 한다."""
+        if t.md5 or not t.dest or t.source.get("copied_from"):
+            return
+        try:
+            meta = self.api().get(t.source["id"], t.source.get("rk", ""))
+        except Exception:  # noqa: BLE001  못 받아도 다운로드는 그대로
+            return
+        if meta.get("md5Checksum") and (t.size is None or str(t.size) == str(meta.get("size", t.size))):
+            t.md5 = meta["md5Checksum"]
 
     def source_for_item(self, it: DriveItem):
         """미리보기 재생용 소스 (다운로드와 같은 규칙: 로그인했으면 API, 아니면 공개 링크)."""
@@ -74,6 +87,7 @@ class Service:
         except DownloadError as e:
             raise DownloadError(f"할당량 초과, 사본 생성도 실패: {e}")
         self.copies.add(meta["id"], t.name, self.auth.email)
+        log.info("임시 사본 만듦: %s", t.name)
         t.source = {**t.source, "id": meta["id"], "rk": "", "mode": "api",
                     "copied_from": orig, "orig_rk": t.source.get("rk", ""), "orig_mode": t.source.get("mode", "api")}
         if meta.get("md5Checksum"):
@@ -115,7 +129,10 @@ class Service:
                     targets.add(f["id"])
         except Exception:  # noqa: BLE001
             pass
-        return sum(self._delete_copy(fid) for fid in targets - in_use)
+        n = sum(self._delete_copy(fid) for fid in targets - in_use)
+        if n:
+            log.info("남아 있던 임시 사본 %d개 정리", n)
+        return n
 
     # ---- 큐 추가
     def plan(self, selected: Iterable[tuple[DriveItem, str]], save_dir: str,

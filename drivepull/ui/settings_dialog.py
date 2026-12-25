@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
+
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout)
 
 from ..auth import import_client_secret, load_client_config
-from ..config import Settings
+from ..config import APP_VERSION, Settings
+from ..log import log_path
+from .widgets import reveal
 
 
 class SettingsDialog(QDialog):
@@ -12,16 +17,34 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.s = settings
         self.setWindowTitle("설정")
-        self.setMinimumWidth(480)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 18)
-        lay.setSpacing(14)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 18)
+        root.setSpacing(18)
+        cols = QHBoxLayout()
+        cols.setSpacing(36)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        for c in (left, right):
+            c.setSpacing(12)
+            cols.addLayout(c, 1)
+        root.addLayout(cols)
 
-        t = QLabel("다운로드")
-        t.setObjectName("sectionTitle")
-        lay.addWidget(t)
+        def title(lay, text: str):
+            t = QLabel(text)
+            t.setObjectName("sectionTitle")
+            lay.addWidget(t)
+
+        def check(lay, attr: str, text: str, tip: str = "") -> QCheckBox:
+            c = QCheckBox(text)
+            c.setChecked(getattr(settings, attr))
+            c.setToolTip(tip)
+            lay.addWidget(c)
+            return c
+
+        # ---- 왼쪽: 다운로드
+        title(left, "다운로드")
         form = QFormLayout()
         form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.auto = QCheckBox("연결 수 자동 조절")
         self.auto.setChecked(settings.auto_connections)
         self.auto.toggled.connect(self._auto_toggled)
@@ -32,39 +55,38 @@ class SettingsDialog(QDialog):
         self.conns_lbl = QLabel()
         form.addRow(self.conns_lbl, self.conns)
         self.files = QSpinBox()
-        for box in (self.conns, self.files):
-            box.lineEdit().setTextMargins(10, 0, 0, 0)
         self.files.setRange(1, 10)
         self.files.setValue(settings.concurrent_files)
         form.addRow("동시에 받을 파일 수", self.files)
-        lay.addLayout(form)
+        self.limit = QSpinBox()
+        self.limit.setRange(0, 2000)
+        self.limit.setSpecialValueText("제한 없음")
+        self.limit.setSuffix(" MB/s")
+        self.limit.setValue(int(settings.speed_limit_mb or 0))
+        self.limit.setToolTip("받는 파일 전체를 합친 속도. 다운로드 화면에서도 바로 바꿀 수 있어요.")
+        form.addRow("속도 제한", self.limit)
+        for box in (self.conns, self.files, self.limit):
+            box.lineEdit().setTextMargins(10, 0, 0, 0)
+            box.setMinimumWidth(150)
+        left.addLayout(form)
         self._auto_toggled(self.auto.isChecked())
+        self.md5 = check(left, "verify_md5", "다 받으면 파일 손상 검사 (구글 로그인 필요)",
+                         "드라이브의 검사값(MD5)과 비교해요. 로그인 없는 공개 링크는 구글이 검사값을 주지 않아서 크기만 확인해요.")
+        self.quota = check(left, "quota_copy_fallback", "구글 제한에 걸리면 내 드라이브 임시 사본으로 받기",
+                           "사본은 다 받거나 취소하면 자동으로 지워요")
+        self.resume = check(left, "resume_on_start", "앱을 켜면 받던 파일 이어받기",
+                            "앱이나 PC가 꺼질 때 받고 있던 파일을 다음에 켰을 때 자동으로 이어받아요. 직접 멈춘 파일은 그대로 둬요.")
+        self.cleanup = check(left, "cleanup_on_exit", "종료할 때 받다 만 파일을 지울지 묻기", "끄면 항상 남겨서 다음에 이어받아요")
+        left.addStretch(1)
 
-        def check(attr: str, text: str, tip: str = "") -> QCheckBox:
-            c = QCheckBox(text)
-            c.setChecked(getattr(settings, attr))
-            c.setToolTip(tip)
-            lay.addWidget(c)
-            return c
-
-        self.md5 = check("verify_md5", "다 받으면 파일 손상 검사", "구글 로그인 상태에서 MD5로 비교")
-        self.quota = check("quota_copy_fallback", "구글 제한에 걸리면 내 드라이브 임시 사본으로 받기",
-                           "사본은 다 받거나 취소하면 자동으로 지움")
-        self.cleanup = check("cleanup_on_exit", "종료할 때 받다 만 파일을 지울지 묻기", "끄면 항상 남겨서 다음에 이어받음")
-
-        t1 = QLabel("앱")
-        t1.setObjectName("sectionTitle")
-        lay.addSpacing(6)
-        lay.addWidget(t1)
-        self.awake = check("keep_awake", "받는 동안 PC 절전 막기", "화면은 꺼져도 됨")
-        self.notify = check("notify_done", "다 받으면 Windows 알림")
-        self.updates = check("check_updates", "새 버전 자동으로 확인하고 미리 받아두기", "설치는 직접 누를 때만")
-        self.in_tray = check("watch_in_tray", "링크 감시 중이면 창을 닫아도 트레이에서 계속")
-
-        t2 = QLabel("구글 연결")
-        t2.setObjectName("sectionTitle")
-        lay.addSpacing(6)
-        lay.addWidget(t2)
+        # ---- 오른쪽: 앱, 구글 연결
+        title(right, "앱")
+        self.awake = check(right, "keep_awake", "받는 동안 PC 절전 막기", "화면은 꺼져도 돼요")
+        self.notify = check(right, "notify_done", "다 받으면 Windows 알림")
+        self.updates = check(right, "check_updates", "새 버전 자동으로 확인하고 미리 받아두기", "설치는 직접 누를 때만 해요")
+        self.in_tray = check(right, "watch_in_tray", "링크 감시 중이면 창을 닫아도 트레이에서 계속")
+        right.addSpacing(10)
+        title(right, "구글 연결")
         row = QHBoxLayout()
         self.client_lbl = QLabel()
         self.client_lbl.setObjectName("muted")
@@ -72,28 +94,42 @@ class SettingsDialog(QDialog):
         b = QPushButton("client_secret.json 불러오기")
         b.clicked.connect(self._import_client)
         row.addWidget(b)
-        lay.addLayout(row)
+        right.addLayout(row)
         self._refresh_client()
-
         self.key = QLineEdit(settings.api_key)
-        self.key.setPlaceholderText("API 키 (선택). 로그인 없이 공개 링크 목록을 API로 읽을 때 사용")
-        lay.addWidget(self.key)
+        self.key.setPlaceholderText("API 키 (선택)")
+        self.key.setToolTip("로그인 없이 공개 링크 목록을 API로 읽을 때 써요")
+        right.addWidget(self.key)
+        right.addStretch(1)
 
         btns = QHBoxLayout()
+        ver = QLabel(f"Drivepull {APP_VERSION}")
+        ver.setObjectName("muted")
+        btns.addWidget(ver)
+        logs = QPushButton("로그 폴더 열기")
+        logs.setObjectName("ghost")
+        logs.setToolTip("문제가 생겼을 때 원인을 찾는 기록(drivepull.log)이 있는 폴더")
+        logs.clicked.connect(self._open_logs)
+        btns.addWidget(logs)
         btns.addStretch(1)
         c = QPushButton("취소")
         c.clicked.connect(self.reject)
         ok = QPushButton("저장")
         ok.setObjectName("primary")
+        ok.setDefault(True)
         ok.clicked.connect(self._save)
         btns.addWidget(c)
         btns.addWidget(ok)
-        lay.addSpacing(6)
-        lay.addLayout(btns)
+        root.addLayout(btns)
+        self.setMinimumWidth(860)
+
+    def _open_logs(self):
+        p = str(log_path())
+        reveal(p if os.path.exists(p) else os.path.dirname(p))
 
     def _auto_toggled(self, on: bool):
         self.conns_lbl.setText("파일당 최대 연결 수" if on else "파일당 연결 수")
-        self.conns.setToolTip("자동 조절이 이 값을 넘지 않음" if on else "항상 이 개수로 나눠 받음")
+        self.conns.setToolTip("자동 조절이 이 값을 넘지 않아요" if on else "항상 이 개수로 나눠 받아요")
 
     def _refresh_client(self):
         cfg = load_client_config()
@@ -118,6 +154,8 @@ class SettingsDialog(QDialog):
         self.s.connections_per_file = self.conns.value()
         self.s.auto_connections = self.auto.isChecked()
         self.s.cleanup_on_exit = self.cleanup.isChecked()
+        self.s.resume_on_start = self.resume.isChecked()
+        self.s.speed_limit_mb = self.limit.value()
         self.s.keep_awake = self.awake.isChecked()
         self.s.notify_done = self.notify.isChecked()
         self.s.check_updates = self.updates.isChecked()

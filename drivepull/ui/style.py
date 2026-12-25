@@ -62,6 +62,9 @@ QPushButton#dest:hover {{ background: #303030; }}
 QPushButton#dest[empty="true"] {{ background: transparent; border: 1px solid {LINE}; }}
 QPushButton#dest[empty="true"]:hover {{ border-color: {MUTED}; background: {PANEL2}; }}
 #groupTitle {{ color: {MUTED}; font-size: 12px; }}
+QPushButton#recent {{ background: transparent; text-align: left; padding: 10px 12px; }}
+QPushButton#recent:hover {{ background: {PANEL2}; }}
+QPushButton[on="true"] {{ border-color: {LINE}; font-weight: 700; }}
 #footer {{ background: {PANEL}; border: 1px solid #292929; border-radius: 12px; }}
 
 QLineEdit {{

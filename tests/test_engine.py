@@ -58,6 +58,7 @@ class Handler(BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def server():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.handle_error = lambda *a: None        # 받다가 끊는 테스트에서 서버 쪽 오류 출력은 숨김
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}/f"

@@ -18,6 +18,7 @@ from typing import Callable, Optional
 import requests
 
 from .config import APP_VERSION, app_dir
+from .log import log
 
 LATEST = "https://api.github.com/repos/kammy0328/DRIVEPULL/releases/latest"
 SETUP, PORTABLE = "DRIVEPULL_Setup.exe", "DRIVEPULL.exe"
@@ -135,6 +136,7 @@ class Updater:
             if info is None or (self.state == "ready" and self.info and self.info["version"] == info["version"]):
                 return
             self.info = info
+            log.info("새 버전 %s 발견", info["version"])
             if not is_frozen() or not info["sha256"] or not info["url"]:
                 self._set("found")
                 return
@@ -148,7 +150,8 @@ class Updater:
             try:
                 self.path = download(info, self.folder, prog)
                 self._set("ready")
-            except (requests.RequestException, OSError, ValueError):
+            except (requests.RequestException, OSError, ValueError) as e:
+                log.warning("새 버전을 미리 받지 못함: %s", e)
                 self._set("found")       # 못 받으면 브라우저로 받게 안내, 6시간 뒤 다시 시도
         finally:
             self._busy.release()
@@ -179,7 +182,8 @@ def apply(path: str, installed: Optional[bool] = None) -> bool:
         swap(sys.executable, str(path))
         relaunch()
         return True
-    except OSError:
+    except OSError as e:
+        log.error("업데이트 적용 실패: %s", e)
         relaunch()
         return False
 

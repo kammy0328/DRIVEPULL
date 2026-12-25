@@ -8,7 +8,17 @@ from typing import Optional
 
 import requests
 
-from .config import CLIENT_SECRET_PATH, TOKEN_PATH
+from .config import CLIENT_SECRET_PATH, LEGACY_TOKEN_PATH, TOKEN_PATH
+from .log import log
+from .secret import protect, unprotect
+
+
+class LoginExpired(Exception):
+    """저장된 로그인이 만료되거나 취소됨 (다시 로그인해야 함)."""
+
+
+def _kind(e: BaseException) -> str:
+    return type(e).__name__ if (type(e).__module__ or "").startswith("google.auth") else ""
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",  # 공유받은 파일 목록·다운로드
@@ -52,6 +62,7 @@ class GoogleAuth:
         self.creds = None
         self.email: str = ""
         self.name: str = ""
+        self.expired = False        # 로그인이 만료돼서 다시 로그인이 필요함
         self._lock = threading.Lock()
 
     @property
@@ -61,19 +72,44 @@ class GoogleAuth:
     def has_client(self) -> bool:
         return load_client_config() is not None
 
+    def _read(self) -> Optional[dict]:
+        """저장된 로그인 정보. 암호화된 파일이 없으면 예전 버전의 평문 파일을 읽어 암호화해 둔다."""
+        try:
+            if TOKEN_PATH.exists():
+                return json.loads(unprotect(TOKEN_PATH.read_bytes()))
+            if LEGACY_TOKEN_PATH.exists():
+                return {"creds": json.loads(LEGACY_TOKEN_PATH.read_text(encoding="utf-8")), "legacy": True}
+        except (OSError, ValueError) as e:
+            log.warning("저장된 로그인을 읽지 못함: %s", e)
+        return None
+
     def load(self) -> bool:
-        if not TOKEN_PATH.exists():
+        data = self._read()
+        if not data:
             return False
         try:
             from google.oauth2.credentials import Credentials
-            creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
-            self.creds = creds
-            self._ensure_valid()
-            self._fetch_profile()
-            return True
-        except Exception:  # noqa: BLE001  토큰 만료/폐기
+            self.creds = Credentials.from_authorized_user_info(data["creds"], SCOPES)
+        except Exception as e:  # noqa: BLE001  파일이 깨짐
+            log.warning("저장된 로그인 형식 오류: %s", e)
             self.creds = None
             return False
+        self.email, self.name = data.get("email", ""), data.get("name", "")
+        if data.get("legacy"):
+            with self._lock:
+                self._save()
+        try:
+            self._ensure_valid()
+        except Exception as e:  # noqa: BLE001
+            if _kind(e) == "RefreshError":
+                log.warning("로그인 만료: %s", e)
+                self.creds = None
+                self.expired = True
+                return False
+            log.info("로그인 확인을 나중으로 미룸 (인터넷 연결 없음): %s", e)
+            return True          # 인터넷이 없을 뿐: 로그인은 유지하고 연결되면 다시 확인
+        self._fetch_profile()
+        return True
 
     def login(self) -> None:
         cfg = load_client_config()
@@ -93,8 +129,10 @@ class GoogleAuth:
             raise RuntimeError("로그인 시간이 초과되었습니다")
         with self._lock:
             self.creds = creds
+            self.expired = False
             self._save()
         self._fetch_profile()
+        log.info("구글 로그인")
 
     def logout(self) -> None:
         with self._lock:
@@ -107,13 +145,28 @@ class GoogleAuth:
             self.creds = None
             self.email = ""
             self.name = ""
-            try:
-                os.remove(TOKEN_PATH)
-            except OSError:
-                pass
+            self.expired = False
+            for p in (TOKEN_PATH, LEGACY_TOKEN_PATH):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        log.info("구글 로그아웃")
 
     def _save(self) -> None:
-        TOKEN_PATH.write_text(self.creds.to_json(), encoding="utf-8")
+        """암호화해서 저장하고, 예전 버전이 남긴 평문 파일은 지운다."""
+        data = {"creds": json.loads(self.creds.to_json()), "email": self.email, "name": self.name}
+        tmp = TOKEN_PATH.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(protect(json.dumps(data).encode("utf-8")))
+            os.replace(tmp, TOKEN_PATH)
+        except OSError as e:
+            log.warning("로그인 저장 실패: %s", e)
+            return
+        try:
+            os.remove(LEGACY_TOKEN_PATH)
+        except OSError:
+            pass
 
     def _ensure_valid(self) -> None:
         if self.creds is None:
@@ -127,7 +180,16 @@ class GoogleAuth:
         with self._lock:
             if self.creds is None:
                 return {}
-            self._ensure_valid()
+            if self.expired:
+                raise LoginExpired()
+            try:
+                self._ensure_valid()
+            except Exception as e:  # noqa: BLE001
+                if _kind(e) == "RefreshError":
+                    log.warning("로그인 만료: %s", e)
+                    self.expired = True
+                    raise LoginExpired() from e
+                raise
             return {"Authorization": f"Bearer {self.creds.token}"}
 
     def force_refresh(self) -> None:
@@ -135,7 +197,14 @@ class GoogleAuth:
             if self.creds is None:
                 return
             from google.auth.transport.requests import Request
-            self.creds.refresh(Request())
+            try:
+                self.creds.refresh(Request())
+            except Exception as e:  # noqa: BLE001
+                if _kind(e) == "RefreshError":
+                    log.warning("로그인 만료: %s", e)
+                    self.expired = True
+                    raise LoginExpired() from e
+                raise
             self._save()
 
     def _fetch_profile(self) -> None:
@@ -147,5 +216,11 @@ class GoogleAuth:
                 u = r.json().get("user", {})
                 self.email = u.get("emailAddress", "")
                 self.name = u.get("displayName", "")
-        except requests.RequestException:
+                with self._lock:
+                    if self.creds is not None:
+                        self._save()      # 인터넷 없이 켜도 계정 이름이 보이게
+        except (requests.RequestException, LoginExpired):
             pass
+        except Exception as e:  # noqa: BLE001
+            if not _kind(e):
+                raise
