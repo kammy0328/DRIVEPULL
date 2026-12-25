@@ -261,3 +261,101 @@ def test_log_file(tmp_path, monkeypatch):
             L.log.removeHandler(h)
             h.close()
         logging.raiseExceptions = True
+
+
+# ---------------------------------------------------------------- 0.14
+def test_normal_exit_resumes_next_time(server, tmp_path):  # noqa: F811
+    """앱을 끄는 순간 받고 있던 파일은 다음에 켜면 이어받을 목록에 있어야 함 (직접 멈춘 건 빼고)."""
+    Handler.delay, Handler.fail_every = 0.1, 0
+    q = tmp_path / "q.json"
+    s = S()
+    s.concurrent_files = 3
+    m = DownloadManager(s, lambda t: FakeSource(server), q)
+    ts = [Task(name=f"{i}.bin", dest=str(tmp_path / f"{i}.bin"), source={"id": str(i)}, size=SIZE) for i in range(3)]
+    m.add(ts)
+    assert wait(lambda: all(t.status == "downloading" for t in ts))
+    m.pause([ts[2].uid])
+    assert wait(lambda: ts[2].status == "paused")
+    m.shutdown()
+    Handler.delay = 0
+    assert [t.status for t in ts] == ["paused", "paused", "paused"]
+    m2 = DownloadManager(S(), lambda t: FakeSource(server), q)
+    m2.hold = True
+    m2.load_queue()
+    assert {m2.get(u).name for u in m2.interrupted} == {"0.bin", "1.bin"}
+    m2.save_queue()                                         # 이어받기를 시작하기 전에 또 꺼져도 잊지 않음
+    m3 = DownloadManager(S(), lambda t: FakeSource(server), q)
+    m3.hold = True
+    m3.load_queue()
+    assert len(m3.interrupted) == 2
+    m3.interrupted = []                                     # 사용자가 이어받지 않기로 한 뒤 (auth_ready 가 비움)
+    m3.save_queue()
+    m4 = DownloadManager(S(), lambda t: FakeSource(server), q)
+    m4.hold = True
+    m4.load_queue()
+    assert m4.interrupted == []
+    for x in (m2, m3, m4):
+        x.shutdown()
+
+
+def test_server_trouble_is_not_called_connection_loss():
+    from drivepull.engine import TransientError, net_error
+    assert str(net_error(requests.ConnectionError("x"))).startswith("연결이 끊겼습니다")
+    assert str(net_error(TransientError("timeout", conn=True))).startswith("연결이 끊겼습니다")
+    assert str(net_error(TransientError("서버 응답 503"))).startswith("구글 서버가 응답하지 않습니다")
+
+
+def test_expired_login_is_told_once_and_server_hiccup_is_not_expiry(auth, tmp_path, monkeypatch):
+    from google.auth.exceptions import RefreshError
+
+    from drivepull.drive import DriveAPI
+    from drivepull.engine import TransientError
+
+    def hiccup(self):
+        raise RefreshError("server error", retryable=True)
+
+    def expired(self):
+        raise RefreshError("invalid_grant")
+
+    monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", hiccup)
+    a = auth.GoogleAuth()
+    assert a.load() and a.logged_in and not a.expired       # 구글 서버가 잠깐 오류를 낸 건 만료가 아님
+    with pytest.raises(TransientError):
+        DriveAPI(a)._headers()
+    assert (tmp_path / "token.bin").exists()
+    monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", expired)
+    b = auth.GoogleAuth()
+    assert not b.load() and b.expired
+    assert not (tmp_path / "token.bin").exists() and not (tmp_path / "token.json").exists()
+    c = auth.GoogleAuth()
+    assert not c.load() and not c.expired                   # 다음에 켤 때는 다시 알리지 않음
+
+
+def test_stage_only_shortage_does_not_block(tmp_path, monkeypatch):
+    import drivepull.disk as D
+    import drivepull.service as SV
+    from drivepull.config import Settings
+    for n in ("QUEUE_PATH", "HISTORY_PATH", "COPIES_PATH", "WATCH_PATH"):
+        monkeypatch.setattr(SV, n, tmp_path / f"{n}.json")
+    free = {"nas": 10 ** 12, "stage": 100}
+    key = lambda p: os.path.relpath(p, tmp_path).split(os.sep)[0]  # noqa: E731
+    monkeypatch.setattr(D, "drive_key", key)
+    monkeypatch.setattr(D, "free_bytes", lambda p: free.get(key(p), 10 ** 12))
+    svc = SV.Service(Settings())
+    t = Task(name="a", dest=str(tmp_path / "nas" / "a"), source={"id": "a"}, size=SIZE, stage=str(tmp_path / "stage"))
+    assert svc.shortage([t]) == []                          # 임시 폴더만 모자라면 바로 받으면 되므로 막지 않음
+    free["nas"] = 100
+    assert len(svc.shortage([t])) == 1
+    svc.shutdown()
+
+
+def test_installed_update_files_are_removed(tmp_path, monkeypatch):
+    from drivepull import updater
+    monkeypatch.setattr(updater, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater, "APP_VERSION", "0.14.0")
+    up = tmp_path / "update"
+    up.mkdir()
+    for n in ("0.11.0_DRIVEPULL_Setup.exe", "0.14.0_DRIVEPULL_Setup.exe", "0.15.0_DRIVEPULL_Setup.exe"):
+        (up / n).write_bytes(b"x")
+    updater.cleanup_old()
+    assert [f.name for f in up.iterdir()] == ["0.15.0_DRIVEPULL_Setup.exe"]      # 받아 둔 새 버전은 남김

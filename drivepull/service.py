@@ -175,7 +175,12 @@ class Service:
 
     def shortage(self, tasks: list[Task]):
         pending = [t for t in self.manager.snapshot() if t.status in UNFINISHED]
-        return shortage(tasks, pending)
+        short = shortage(tasks, pending)
+        if short and any(t.stage for t in tasks):
+            # 임시 폴더만 모자란 경우는 엔진이 그 파일을 저장 위치에 바로 받으므로 막지 않는다
+            direct = [Task(name=t.name, dest=t.dest, source=t.source, size=t.size) for t in tasks]
+            return shortage(direct, pending)
+        return short
 
     def start(self, tasks: list[Task]) -> int:
         self.manager.add(tasks)

@@ -206,6 +206,12 @@ def swap(exe: str, new: str) -> None:
 
 def cleanup_old() -> None:
     """지난번 업데이트에서 이름만 바꿔둔 예전 exe 삭제 (방금 꺼진 앱이 놓을 때까지 잠깐 기다림)."""
+    try:        # 이미 설치한 버전의 설치 파일(약 50MB)은 지움
+        for f in (app_dir() / "update").iterdir():
+            if parse_version(f.name.split("_", 1)[0]) <= parse_version(APP_VERSION):
+                f.unlink()
+    except (OSError, ValueError):
+        pass
     if not is_frozen():
         return
     old = sys.executable + OLD_SUFFIX

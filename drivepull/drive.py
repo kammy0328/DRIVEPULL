@@ -248,8 +248,8 @@ class DriveAPI:
             except LoginExpired:
                 raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
             except Exception as e:  # noqa: BLE001
-                if type(e).__name__ == "TransportError":      # 토큰을 새로 받으려는데 인터넷이 없음
-                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})")
+                if type(e).__name__ in ("TransportError", "RefreshError"):   # 토큰을 새로 받으려는데 인터넷이 없거나 구글이 잠깐 오류
+                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})", conn=True)
                 raise
         if rk_pairs:
             h["X-Goog-Drive-Resource-Keys"] = ",".join(f"{k}/{v}" for k, v in rk_pairs.items() if v)
@@ -274,7 +274,7 @@ class DriveAPI:
                                  json=json_body, timeout=TIMEOUT, stream=stream)
             except requests.RequestException as e:
                 if attempt == 5:
-                    raise TransientError(str(e))
+                    raise TransientError(str(e), conn=True)
                 threading.Event().wait(1.5 ** attempt)
                 continue
             if r.status_code < 400:
@@ -287,9 +287,9 @@ class DriveAPI:
                 except LoginExpired:
                     raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
                 except Exception as e:  # noqa: BLE001
-                    if type(e).__name__ != "TransportError":
+                    if type(e).__name__ not in ("TransportError", "RefreshError"):
                         raise
-                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})")
+                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})", conn=True)
                 continue
             if isinstance(err, TransientError) and stream:
                 raise err   # 다운로드 요청은 엔진이 재시도하면서 연결 수도 조절한다
@@ -761,7 +761,7 @@ class PublicSource:
         try:
             r = sess.get(url, headers=h, cookies=self.cookies, stream=True, timeout=TIMEOUT)
         except requests.RequestException as e:
-            raise TransientError(str(e))
+            raise TransientError(str(e), conn=True)
         if r.status_code == 429 or r.status_code >= 500:
             r.close()
             raise TransientError(f"서버 응답 {r.status_code}", throttle=r.status_code == 429)

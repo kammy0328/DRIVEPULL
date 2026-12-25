@@ -234,7 +234,10 @@ def test_download_states_are_spelled_out(win):
     assert win.seg_dl.count() == 2                           # 끊겨서 기다리는 것도 받는 중으로 셈
     ts[3].status = "paused"
     win._refresh_downloads()
-    assert not win.side_stat.isHidden() and win.side_lbl.text().startswith("연결 끊김")    # 다른 화면에서도 보이게
+    assert not win.side_stat.isHidden() and "다시 시도" in win.side_lbl.text()             # 다른 화면에서도 보이게
+    ts[0].error = "구글 서버가 응답하지 않습니다: 서버 응답 503"
+    win._refresh_downloads()
+    assert _status(win, ts[0]).startswith("구글 응답 없음 · ")                              # 인터넷 문제가 아닐 땐 다르게
     ts[3].status = "queued"                                  # (실제로 돌고 있는 작업이 아니라서 대기로 바꿔 둠)
     win._toggle_all()
     assert ts[0].status == ts[3].status == "paused"
@@ -354,3 +357,63 @@ def test_stage_setting_needs_a_local_folder(monkeypatch, tmp_path):
     assert d.stage.isChecked() and str(tmp_path) in d.stage_lbl.text()
     d._save()
     assert s.stage_network and s.stage_dir == os.path.normpath(str(tmp_path))
+
+
+# ---------------------------------------------------------------- 0.14
+def _big(win):
+    from drivepull.drive import DriveItem, DriveLink
+    kids = [DriveItem(id="m1", name="A001.mov", size=10), DriveItem(id="m2", name="A002.mov", size=10),
+            DriveItem(id="p1", name="A001_proxy.mp4", size=5)]
+    sub = DriveItem(id="d", name="스틸", is_folder=True, children=[DriveItem(id="j1", name="still.jpg", size=1),
+                                                                 DriveItem(id="m3", name="B001.mov", size=10)])
+    root = DriveItem(id="R", name="폴더", is_folder=True, children=kids + [sub])
+    win._on_listed(root, "", win._req, [DriveLink("folder", "R")])
+    return {it.name: q for q, it in win._iter_file_items()}
+
+
+def _names(win):
+    return sorted(it.name for it, _ in win._selected())
+
+
+def test_select_all_while_searching_takes_only_visible_files(win):
+    from PySide6.QtCore import Qt
+    q = _big(win)
+    win._check_all(False)
+    win.filter.setText(".mov")
+    win._check_all(True)
+    assert _names(win) == ["A001.mov", "A002.mov", "B001.mov"]          # 검색에 안 걸린 프록시·사진은 그대로
+    win._update_summary()
+    assert win.all_btn.text() == "선택 해제"                              # 보이는 건 다 선택됨
+    win._check_all(False)
+    assert _names(win) == []
+    q["still.jpg"].setCheckState(0, Qt.Checked)                          # 검색 전에 골라 둔 것
+    win._update_summary()
+    assert "검색에 안 보이는 1개 포함" in win.sel_lbl.text()
+    folder = q["B001.mov"].parent()
+    folder.setCheckState(0, Qt.Checked)                                  # 검색 중에 폴더를 체크
+    assert _names(win) == ["B001.mov", "still.jpg"]
+    folder.setCheckState(0, Qt.Unchecked)
+    assert _names(win) == ["still.jpg"]                                  # 안 보이는 파일의 선택은 건드리지 않음
+    win.filter.setText("")
+    win._check_all(True)
+    assert len(_names(win)) == 5                                         # 검색을 지우면 전체
+
+
+def test_blocked_file_opens_preview_window(win, monkeypatch):
+    import drivepull.ui.preview as P
+    calls = []
+    monkeypatch.setattr(P, "find_browser", lambda: r"C:\chrome.exe")
+    monkeypatch.setattr(P.subprocess, "Popen", lambda args, **k: calls.append(args))
+    q = _big(win)
+    it = q["A001.mov"].data(0, 257)
+    it.blocked, it.resource_key = True, "rk1"
+    win.play_item(q["A001.mov"])
+    assert calls[0][0] == r"C:\chrome.exe"
+    assert calls[0][1] == "--app=https://drive.google.com/file/d/m1/preview?resourcekey=rk1"
+    assert "미리보기 창" in win.toast.text()
+    opened = []
+    monkeypatch.setattr(P, "find_browser", lambda: "")
+    from PySide6.QtGui import QDesktopServices
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: opened.append(u.toString()) or True)
+    win.play_item(q["A001.mov"])
+    assert opened == ["https://drive.google.com/file/d/m1/view?resourcekey=rk1"] and "브라우저" in win.toast.text()
