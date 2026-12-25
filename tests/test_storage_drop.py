@@ -221,12 +221,12 @@ def test_network_drive_records_only_what_reached_it(server, tmp_path, monkeypatc
     broke = {}
 
     def fail_sync(fd):
+        # 확인이 실패하는 바로 그 순간의 기록을 잡아 둔다. (타이머에서 미리 읽으면, 읽은 뒤 끊기기 전에
+        # 정상 기록이 한 번 더 끼어들 수 있어서 가끔 어긋났음)
+        broke.setdefault("state", open(t.state_path).read())
         raise OSError(errno.EIO, "끊김")
 
-    def later():
-        broke["state"] = open(t.state_path).read()
-        monkeypatch.setattr(E.os, "fsync", fail_sync)
-    threading.Timer(1.2, later).start()
+    threading.Timer(1.2, lambda: monkeypatch.setattr(E.os, "fsync", fail_sync)).start()
     with pytest.raises(StorageError):
         dl.run()
     # 처음(받은 게 없을 때)을 빼면, 기록할 때마다 먼저 NAS 에 적혔는지 확인함
