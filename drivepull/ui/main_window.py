@@ -27,6 +27,7 @@ from .motion import DropOverlay, TabLine, Toast
 from .grid import ThumbGrid, fmt_when, info_text, sort_value
 from .names import InfoDelegate, NameDelegate
 from .history_page import HistoryPage
+from .row_actions import RowActions
 from .settings_dialog import SettingsDialog
 from .taskbar import Taskbar
 from .thumbs import ThumbLoader
@@ -85,61 +86,6 @@ class DlItem(QTreeWidgetItem):
         if va is None or vb is None or va == vb:
             return natural_key(self.text(0)) < natural_key(other.text(0))
         return va < vb
-
-
-class RowActions(QWidget):
-    """다운로드 목록 각 줄의 일시정지/재개, 취소, 삭제 버튼."""
-
-    clicked = Signal(str, str)   # action, uid
-
-    def __init__(self, uid: str):
-        super().__init__()
-        self.uid = uid
-        self.status = None
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(4, 0, 4, 0)
-        lay.setSpacing(2)
-        self.toggle = self._btn("toggle")
-        self.cancel = self._btn("cancel", "cancel", "취소 (받던 임시 파일 삭제)")
-        self.delete = self._btn("delete", "trash", "목록에서 삭제")
-        for b in (self.toggle, self.cancel, self.delete):
-            sp = b.sizePolicy()
-            sp.setRetainSizeWhenHidden(True)   # 숨겨도 버튼 위치가 밀리지 않게
-            b.setSizePolicy(sp)
-            lay.addWidget(b)
-        lay.addStretch(1)
-
-    def _btn(self, action, icon=None, tip=""):
-        b = QToolButton()
-        b.setAutoRaise(True)
-        b.setCursor(Qt.PointingHandCursor)
-        b.setIconSize(QSize(16, 16))
-        b.setFixedSize(28, 26)
-        if icon:
-            b.setIcon(make_icon(icon))
-        b.setToolTip(tip)
-        b.clicked.connect(lambda: self.clicked.emit(action, self.uid))
-        return b
-
-    def set_status(self, status: str):
-        if status == self.status:
-            return
-        self.status = status
-        if status in OPEN:
-            self.toggle.setIcon(make_icon("pause"))
-            self.toggle.setToolTip("일시정지")
-        elif status in ("done", "skipped"):
-            self.toggle.setIcon(make_icon("folder"))
-            self.toggle.setToolTip("폴더 열기")
-        elif status in ("error", "canceled"):
-            self.toggle.setIcon(make_icon("retry"))
-            self.toggle.setToolTip("다시 받기" if status == "canceled" else "다시 시도")
-        else:
-            self.toggle.setIcon(make_icon("play"))
-            self.toggle.setToolTip("재개")
-        self.cancel.setVisible(status in UNFINISHED)
-        self.delete.setToolTip("목록에서 삭제 (받은 파일은 그대로)" if status in ("done", "skipped")
-                               else "목록에서 삭제 (받던 임시 파일도 삭제)")
 
 
 START = ("드라이브 링크를 붙여넣으세요", "창 아무 곳에서나 Ctrl+V, 또는 링크를 끌어다 놓아도 돼요. 여러 개도 한 번에 돼요.")
@@ -800,6 +746,10 @@ class MainWindow(QMainWindow):
         self.dl.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.dl_bar = ProgressDelegate(self.dl)
         self.dl.setItemDelegateForColumn(2, self.dl_bar)
+        self.dl_actions = RowActions(self.dl, 6)
+        self.dl_actions.clicked.connect(self._row_action)
+        self.dl.setItemDelegateForColumn(6, self.dl_actions)
+        self._dl_seen: dict[str, tuple] = {}       # 줄마다 마지막으로 그린 내용 (안 바뀐 줄은 다시 쓰지 않음)
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
@@ -1208,9 +1158,13 @@ class MainWindow(QMainWindow):
         if self._hist_ver == self.svc.history.version:
             return
         self._hist_ver = self.svc.history.version
-        for qs in self._id_to_items.values():
-            for q in qs:
-                self._mark_received(q)
+        fids = self.svc.history.take_changed()
+        if len(fids) > 300:          # 한꺼번에 많이 바뀌었으면 전부 다시 확인
+            todo = [q for qs in self._id_to_items.values() for q in qs]
+        else:                        # 보통은 방금 다 받은 파일 몇 개만
+            todo = [q for fid in fids for q in self._id_to_items.get(fid, ())]
+        for q in todo:
+            self._mark_received(q)
         self.grid.refresh_checks()
 
     def _on_size(self, fid: str, size):
@@ -1522,7 +1476,7 @@ class MainWindow(QMainWindow):
         n = self.svc.start(tasks)
         self._switch_page(1)
         self._refresh_downloads()
-        self._toast(f"{n:,}개 파일을 다운로드 목록에 추가했어요")
+        self._toast(f"{n:,}개 파일을 다운로드 목록에 추가했어요" if n else "이미 다운로드 목록에 있는 파일이에요")
 
     def _confirm_space(self, tasks) -> bool:
         """받기 전에 디스크 공간 확인. 모자라면 얼마가 모자란지 알려주고 물어본다."""
@@ -1661,15 +1615,42 @@ class MainWindow(QMainWindow):
             self._dl_reorder = False
             self.dl.clear()
             self._dl_rows.clear()
+            self._dl_seen.clear()
         uids = {t.uid for t in tasks}
-        for uid in list(self._dl_rows):
-            if uid not in uids:
+        gone = [uid for uid in self._dl_rows if uid not in uids]
+        if len(gone) > 100:          # 한꺼번에 많이 지울 땐 (완료 항목 지우기) 하나씩 빼는 것보다 새로 만드는 게 빠름
+            self.dl.clear()
+            self._dl_rows.clear()
+            self._dl_seen.clear()
+        else:
+            for uid in gone:
                 q = self._dl_rows.pop(uid)
+                self._dl_seen.pop(uid, None)
                 idx = self.dl.indexOfTopLevelItem(q)
                 if idx >= 0:
                     self.dl.takeTopLevelItem(idx)
         active = queued = done = 0
+        now = time.time()
+        fresh, moving = [], {}
         for t in tasks:
+            if t.status in RUNNING:
+                active += 1
+            elif t.status in ("queued",) + PARKED:
+                queued += 1
+            elif t.status in ("done", "skipped"):
+                done += 1
+            prog = (t.done_bytes / t.size) if t.size else (1.0 if t.status in ("done", "skipped") else 0.0)
+            if t.status in ("verifying", "moving") and t.size:
+                prog = t.verify_bytes / t.size
+            if t.status in ProgressDelegate.MOVING or self.dl_bar.shown.get(t.uid, prog) != prog:
+                moving[t.uid] = (prog, t.status)
+            # 안 바뀐 줄은 건너뜀 (대기 중인 파일이 수천 개여도 0.4초마다 전부 다시 쓰지 않게)
+            seen = (t.status, t.done_bytes, t.verify_bytes, int(t.speed) >> 14, t.connections, t.error, t.note,
+                    t.verified, t.size, t.dest, t.disk_wait >= SLOW_DISK,
+                    int(t.retry_at - now) if t.status in PARKED else 0)
+            if self._dl_seen.get(t.uid) == seen:
+                continue
+            self._dl_seen[t.uid] = seen
             q = self._dl_rows.get(t.uid)
             if q is None:
                 q = DlItem([t.name, "", "", "", "", "", ""])
@@ -1678,14 +1659,8 @@ class MainWindow(QMainWindow):
                 q.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
                 q.setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
                 q.setTextAlignment(4, Qt.AlignRight | Qt.AlignVCenter)
-                self.dl.addTopLevelItem(q)
+                fresh.append(q)
                 self._dl_rows[t.uid] = q
-                acts = RowActions(t.uid)
-                acts.clicked.connect(self._row_action)
-                self.dl.setItemWidget(q, 6, acts)
-            prog = (t.done_bytes / t.size) if t.size else (1.0 if t.status in ("done", "skipped") else 0.0)
-            if t.status in ("verifying", "moving") and t.size:
-                prog = t.verify_bytes / t.size
             q.setData(2, PROGRESS_ROLE, prog)
             q.setData(2, STATUS_ROLE, t.status)
             q.setData(1, SORT_ROLE, t.size or 0)
@@ -1694,9 +1669,6 @@ class MainWindow(QMainWindow):
             q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "moving", "offline", "waiting", "queued", "paused",
                                      "error", "canceled", "done", "skipped"].index(t.status)
                       if t.status in STATUS_LABEL else 99)
-            w = self.dl.itemWidget(q, 6)
-            if isinstance(w, RowActions):
-                w.set_status(t.status)
             q.setText(1, fmt_size(t.size))
             running = t.status in RUNNING
             q.setText(3, fmt_speed(t.speed) if running else "")
@@ -1713,10 +1685,10 @@ class MainWindow(QMainWindow):
             if t.status == "error":
                 label = "오류: " + (t.error.split(".")[0].split(" (")[0] if t.error else "")
             elif t.status == "waiting":
-                left = max(0, int((t.retry_at - time.time()) // 60) + 1)
+                left = max(0, int((t.retry_at - now) // 60) + 1)
                 label = f"구글 제한 · {left}분 후 재시도"
             elif t.status == "offline":
-                left = max(0, int(t.retry_at - time.time()))
+                left = max(0, int(t.retry_at - now))
                 why = "구글 응답 없음" if t.error.startswith("구글") else "연결 끊김"
                 label = f"{why} · {left}초 후 재시도" if left < 90 else f"{why} · {left // 60 + 1}분 후 재시도"
             elif t.status == "done":
@@ -1742,16 +1714,17 @@ class MainWindow(QMainWindow):
                            if not t.stage and is_network_path(t.dest) else ""))
             q.setToolTip(0, tip)
             q.setToolTip(5, tip)
-            if running:
-                active += 1
-            elif t.status in ("queued",) + PARKED:
-                queued += 1
-            elif t.status in ("done", "skipped"):
-                done += 1
+        if fresh:
+            # 정렬을 잠깐 끄고 한꺼번에 넣는다: 정렬은 한 번만 하고, 정렬이 켜진 채로 여러 줄을 넣으면 Qt 가 순서를 뒤집어 넣는다
+            col, order = self.dl.header().sortIndicatorSection(), self.dl.header().sortIndicatorOrder()
+            self.dl.setSortingEnabled(False)
+            self.dl.addTopLevelItems(fresh)
+            self.dl.header().setSortIndicator(col, order)
+            self.dl.setSortingEnabled(True)
         n_open = active + queued
         self.seg_dl.set_count(n_open)
         spd = self.svc.manager.total_speed()
-        self.dl_bar.wake()
+        self.dl_bar.wake(moving, uids)
         self.mark.set_active(active > 0)
         parts = []
         open_ = [t for t in tasks if t.status in OPEN]

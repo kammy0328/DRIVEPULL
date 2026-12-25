@@ -13,6 +13,7 @@ import random
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -980,28 +981,77 @@ class DownloadManager:
         self._sched.start()
 
     # ---- 큐 조작
-    def add(self, tasks: list[Task]) -> None:
+    def add(self, tasks: list[Task]) -> int:
+        """목록에 넣는다. 돌려주는 값: 새로 넣었거나 다시 시작시킨 개수."""
+        n = 0
+        again = []
         with self.lock:
-            existing = {t.dest for t in self.tasks if t.status not in ("done", "skipped")}
+            # 저장 경로가 같은 작업 (Windows 는 대소문자를 구분하지 않음). 임시 파일을 같이 쓰게 되면 파일이 망가진다.
+            taken = {os.path.normcase(t.dest): t for t in self.tasks if t.status not in ("done", "skipped")}
+            got = {(os.path.normcase(t.dest), t.source.get("id")) for t in self.tasks
+                   if t.status in ("done", "skipped")}
             for t in tasks:
-                if t.dest in existing:
-                    continue
+                key = os.path.normcase(t.dest)
+                other = taken.get(key)
+                if other is None and (key, t.source.get("id")) in got and not t.source.get("force") \
+                        and t.size is not None and os.path.exists(fs_path(t.dest)) \
+                        and os.path.getsize(fs_path(t.dest)) == t.size:
+                    continue         # 이미 다 받아서 목록에 있는 파일: 같은 줄을 또 만들지 않음
+                if other is not None and other.source.get("id") == t.source.get("id"):
+                    # 같은 파일을 또 추가함: 멈춰 있던 거면 다시 시작
+                    if other.status not in ("paused", "error", "canceled"):
+                        continue
+                    changed = (t.source.get("force") or t.size != other.size
+                               or bool(t.md5 and other.md5 and t.md5 != other.md5))
+                    if not changed:
+                        again.append(other.uid)
+                        n += 1
+                        continue
+                    # 그 사이 드라이브에서 내용이 바뀐 파일: 받던 건 버리고 새로 받음
+                    self._delete_partial(other)
+                    self.tasks.remove(other)
+                    self._dropped(other)
+                    del taken[key]
+                    other = None
+                if other is not None:
+                    # 이름만 같은 다른 파일 (다른 폴더의 같은 이름 등): 번호를 붙여 따로 저장
+                    root, ext = os.path.splitext(t.dest)
+                    i = 1
+                    while (os.path.normcase(f"{root} ({i}){ext}") in taken
+                           or os.path.exists(fs_path(f"{root} ({i}){ext}"))):
+                        i += 1
+                    t.dest = f"{root} ({i}){ext}"
+                    t.note = f"같은 이름의 다른 파일이 받는 중이라 {os.path.basename(t.dest)} 로 저장"
+                    key = os.path.normcase(t.dest)
                 if not t.source.get("force") and os.path.exists(fs_path(t.dest)) and t.size is not None \
                         and os.path.getsize(fs_path(t.dest)) == t.size:
                     t.status = "skipped"
                     t.done_bytes = t.size
+                else:
+                    taken[key] = t
                 self.tasks.append(t)
+                n += 1
             self._dirty = True
+        if again:
+            self.resume(again)
         self._wake.set()
+        return n
 
     def get(self, uid: str) -> Optional[Task]:
         with self.lock:
             return next((t for t in self.tasks if t.uid == uid), None)
 
+    def _pick(self, uids) -> dict:
+        """uid → 작업. 수천 개를 한꺼번에 다룰 때 하나씩 찾으면 느려서 한 번에 찾는다. (lock 안에서)"""
+        want = set(uids)
+        return {t.uid: t for t in self.tasks if t.uid in want}
+
     def pause(self, uids) -> None:
+        uids = list(uids)
         with self.lock:
+            found = self._pick(uids)
             for uid in uids:
-                t = self.get(uid)
+                t = found.get(uid)
                 if not t:
                     continue
                 if uid in self._running:
@@ -1013,9 +1063,11 @@ class DownloadManager:
             self._dirty = True
 
     def resume(self, uids) -> None:
+        uids = list(uids)
         with self.lock:
+            found = self._pick(uids)
             for uid in uids:
-                t = self.get(uid)
+                t = found.get(uid)
                 if t and t.status in ("paused", "error", "canceled") + PARKED:
                     if t.status == "canceled":
                         t.done_bytes = 0
@@ -1044,35 +1096,44 @@ class DownloadManager:
     def remove(self, uids, delete_partial: bool = True) -> None:
         uids = list(uids)
         with self.lock:
+            found = self._pick(uids)
+            gone = []
             for uid in uids:
                 if uid in self._running:
                     self._want[uid] = "remove"
                     self._running[uid][1].set()
-                else:
-                    t = self.get(uid)
-                    if t:
-                        if delete_partial and t.status not in ("done", "skipped"):
-                            self._delete_partial(t)
-                        self.tasks.remove(t)
-                        self._dropped(t)
+                elif uid in found:
+                    gone.append(found.pop(uid))
+            if delete_partial:
+                self._delete_partials([t for t in gone if t.status not in ("done", "skipped")])
+            if gone:
+                ids = {t.uid for t in gone}
+                self.tasks = [t for t in self.tasks if t.uid not in ids]
+            for t in gone:
+                self._dropped(t)
             self._dirty = True
 
     def cancel(self, uids) -> None:
         """받기를 멈추고 임시 파일을 지운다. 목록에는 '취소됨'으로 남아서 다시 받을 수 있다."""
+        uids = list(uids)
         with self.lock:
+            found = self._pick(uids)
+            stopped = []
             for uid in uids:
-                t = self.get(uid)
+                t = found.get(uid)
                 if not t or t.status in ("done", "skipped", "canceled"):
                     continue
                 if uid in self._running:
                     self._want[uid] = "cancel"
                     self._running[uid][1].set()
                 else:
-                    self._delete_partial(t)
-                    self._dropped(t)
-                    t.status = "canceled"
-                    t.done_bytes = 0
-                    t.retry_at = 0.0
+                    stopped.append(t)
+            self._delete_partials(stopped)
+            for t in stopped:
+                self._dropped(t)
+                t.status = "canceled"
+                t.done_bytes = 0
+                t.retry_at = 0.0
             self._dirty = True
 
     def partial_tasks(self) -> list[Task]:
@@ -1085,9 +1146,10 @@ class DownloadManager:
         """미완료 작업의 임시 파일을 지우고 목록에서 뺀다 (종료 시 정리). 지운 개수."""
         with self.lock:
             todo = [t for t in self.tasks if t.status in UNFINISHED and t.uid not in self._running]
+            self._delete_partials(todo)
+            ids = {t.uid for t in todo}
+            self.tasks = [t for t in self.tasks if t.uid not in ids]
             for t in todo:
-                self._delete_partial(t)
-                self.tasks.remove(t)
                 self._dropped(t)
             self._dirty = True
         self.save_queue()
@@ -1144,6 +1206,33 @@ class DownloadManager:
     def has_active(self) -> bool:
         with self.lock:
             return bool(self._running) or any(t.status == "queued" for t in self.tasks)
+
+    def _delete_partials(self, tasks) -> None:
+        """여러 작업의 임시 파일 지우기. 많을 땐 폴더를 한 번만 읽어서 실제로 임시 파일이 있는 것만 지운다.
+        (NAS 에서는 파일 하나를 확인할 때마다 왕복이 생겨서, 수천 개를 하나씩 확인하면 그동안 화면이 멈춘다.)"""
+        tasks = list(tasks)
+        if len(tasks) <= 8:
+            for t in tasks:
+                self._delete_partial(t)
+            return
+
+        def norm(name: str) -> str:
+            return os.path.normcase(unicodedata.normalize("NFC", name))
+
+        listed: dict = {}
+        for t in tasks:
+            folder = os.path.dirname(t.part_path)
+            if folder not in listed:
+                try:
+                    listed[folder] = {norm(n) for n in os.listdir(fs_path(folder))}
+                except FileNotFoundError:
+                    listed[folder] = set()
+                except OSError:
+                    listed[folder] = None          # 폴더를 못 읽으면 하나씩 확인
+            names = listed[folder]
+            base = norm(os.path.basename(t.part_path))
+            if names is None or base in names or base + ".json" in names or base + ".json.tmp" in names:
+                self._delete_partial(t)
 
     @staticmethod
     def _delete_partial(t: Task) -> None:

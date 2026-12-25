@@ -53,6 +53,7 @@ class History:
         self.lock = threading.RLock()
         self.data: dict[str, dict] = load_json(path, {})
         self.version = 0            # 바뀔 때마다 증가 (UI 갱신용)
+        self._touched: set[str] = set()     # 지난번 take_changed() 뒤로 바뀐 파일 ID
         self._timer: Optional[threading.Timer] = None
 
     def record(self, t) -> None:
@@ -64,6 +65,7 @@ class History:
                                           t.source.get("mod", "")),
                               "name": t.name, "path": t.dest, "at": int(time.time())}
             self.version += 1
+            self._touched.add(fid)
             if self._timer is None:     # 작은 파일이 많아도 2초에 한 번만 저장
                 self._timer = threading.Timer(2.0, self.save)
                 self._timer.daemon = True
@@ -81,6 +83,12 @@ class History:
         with self.lock:
             return self.data.get(fid)
 
+    def take_changed(self) -> set[str]:
+        """지난번에 물어본 뒤로 기록이 바뀐 파일 ID. (화면이 바뀐 파일만 다시 그리게)"""
+        with self.lock:
+            got, self._touched = self._touched, set()
+            return got
+
     def items(self) -> list[tuple[str, dict]]:
         with self.lock:
             return [(k, v) for k, v in self.data.items() if isinstance(v, dict)]
@@ -89,6 +97,7 @@ class History:
         with self.lock:
             for f in fids:
                 self.data.pop(f, None)
+                self._touched.add(f)
             self.version += 1
         self.save()
 

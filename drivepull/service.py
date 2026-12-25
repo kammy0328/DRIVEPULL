@@ -183,11 +183,11 @@ class Service:
         return short
 
     def start(self, tasks: list[Task]) -> int:
-        self.manager.add(tasks)
+        n = self.manager.add(tasks)
         for t in tasks:
             if t.status == "skipped":         # 이미 디스크에 있는 파일도 받은 것으로 기록
                 self.history.record(t)
-        return len(tasks)
+        return n
 
     def _watch_enqueue(self, selected, save_dir, keep, use_underscore) -> int:
         return self.start(self.plan(selected, save_dir, keep, use_underscore))
