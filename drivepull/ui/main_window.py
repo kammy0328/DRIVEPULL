@@ -761,7 +761,7 @@ class MainWindow(QMainWindow):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
         self.dl_cols = Columns(self.dl, "downloads6", self.s,
-                               {0: 300, 1: 80, 2: 148, 3: 108, 4: 84, 5: 216, 6: 104},
+                               {0: 300, 1: 80, 2: 144, 3: 108, 4: 84, 5: 216, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)
