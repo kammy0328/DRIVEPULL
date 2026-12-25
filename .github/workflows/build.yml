@@ -94,6 +94,7 @@ jobs:
       - name: UI screenshots
         shell: pwsh
         run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "resolution: $_" }
           python tools/shots.py shots
           $env:QT_SCALE_FACTOR = "1.5"            # 화면 배율 150% 에서의 모습
           python tools/shots.py shots\150
