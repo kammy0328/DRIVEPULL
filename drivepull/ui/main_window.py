@@ -16,7 +16,7 @@ from ..config import APP_VERSION, Settings
 from ..disk import is_network_path
 from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
-from ..engine import PARKED, STATUS_LABEL, UNFINISHED
+from ..engine import AFTER, PARKED, STATUS_LABEL, UNFINISHED
 from ..log import log
 from ..service import Service
 from ..updater import Updater
@@ -41,7 +41,7 @@ SORT_KEYS = [("name", "이름"), ("size", "크기"), ("type", "종류"), ("modif
              ("uploaded", "업로드")]
 SORT_COLS = {"name": 0, "info": 1, "size": 2, "type": 3, "modified": 4, "uploaded": 5}
 COL_KEYS = {v: k for k, v in SORT_COLS.items()}
-RUNNING = ("downloading", "starting", "verifying", "moving")
+RUNNING = ("downloading", "starting") + AFTER
 SLOW_DISK = 0.6          # 연결들이 기다린 시간 중 저장이 이만큼을 넘으면 저장 위치가 병목
 OPEN = RUNNING + ("queued",) + PARKED        # 받고 있거나 곧 받을 상태
 LIMITS = (0, 10, 20, 50, 100)                # 속도 제한 바로 고르기 (초당 MB)
@@ -750,6 +750,7 @@ class MainWindow(QMainWindow):
         self.dl_actions.clicked.connect(self._row_action)
         self.dl.setItemDelegateForColumn(6, self.dl_actions)
         self._dl_seen: dict[str, tuple] = {}       # 줄마다 마지막으로 그린 내용 (안 바뀐 줄은 다시 쓰지 않음)
+        self._pace_told = False                    # 구글 요청 제한 안내를 한 번만
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
@@ -1640,13 +1641,13 @@ class MainWindow(QMainWindow):
             elif t.status in ("done", "skipped"):
                 done += 1
             prog = (t.done_bytes / t.size) if t.size else (1.0 if t.status in ("done", "skipped") else 0.0)
-            if t.status in ("verifying", "moving") and t.size:
+            if t.status in AFTER and t.size:
                 prog = t.verify_bytes / t.size
             if t.status in ProgressDelegate.MOVING or self.dl_bar.shown.get(t.uid, prog) != prog:
                 moving[t.uid] = (prog, t.status)
             # 안 바뀐 줄은 건너뜀 (대기 중인 파일이 수천 개여도 0.4초마다 전부 다시 쓰지 않게)
             seen = (t.status, t.done_bytes, t.verify_bytes, int(t.speed) >> 14, t.connections, t.error, t.note,
-                    t.verified, t.size, t.dest, t.disk_wait >= SLOW_DISK,
+                    t.verified, t.size, t.dest, t.disk_wait >= SLOW_DISK, t.unzipped, t.zip_removed,
                     int(t.retry_at - now) if t.status in PARKED else 0)
             if self._dl_seen.get(t.uid) == seen:
                 continue
@@ -1666,13 +1667,14 @@ class MainWindow(QMainWindow):
             q.setData(1, SORT_ROLE, t.size or 0)
             q.setData(2, SORT_ROLE, round(prog, 3))
             q.setData(3, SORT_ROLE, round(t.speed / 1e5))
-            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "moving", "offline", "waiting", "queued", "paused",
-                                     "error", "canceled", "done", "skipped"].index(t.status)
+            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "moving", "unzipping", "offline", "waiting",
+                                     "queued", "paused", "error", "canceled", "done", "skipped"].index(t.status)
                       if t.status in STATUS_LABEL else 99)
             q.setText(1, fmt_size(t.size))
             running = t.status in RUNNING
             q.setText(3, fmt_speed(t.speed) if running else "")
-            left_bytes = (t.size - (t.verify_bytes if t.status == "moving" else t.done_bytes)) if t.size else 0
+            left_bytes = (t.size - (t.verify_bytes if t.status in ("moving", "unzipping") else t.done_bytes)) \
+                if t.size else 0
             eta = (left_bytes / t.speed) if (running and t.size and t.speed > 1) else None
             q.setText(4, fmt_eta(eta))
             q.setData(4, SORT_ROLE, int(eta) if eta else 10 ** 9)
@@ -1689,14 +1691,21 @@ class MainWindow(QMainWindow):
                 label = f"구글 제한 · {left}분 후 재시도"
             elif t.status == "offline":
                 left = max(0, int(t.retry_at - now))
-                why = "구글 응답 없음" if t.error.startswith("구글") else "연결 끊김"
+                why = ("저장 위치 끊김" if t.error.startswith("저장 위치") else "구글 요청 제한"
+                       if t.error.startswith("구글 요청 제한") else "구글 응답 없음" if t.error.startswith("구글")
+                       else "연결 끊김")
                 label = f"{why} · {left}초 후 재시도" if left < 90 else f"{why} · {left // 60 + 1}분 후 재시도"
             elif t.status == "done":
-                label = "완료 · 검증됨" if t.verified else "완료 · 검증 안 됨"
+                unzip_failed = not t.unzipped and t.note.startswith("압축")
+                label = ("완료 · 압축 풀고 zip 삭제" if t.zip_removed else "완료 · 압축 풂" if t.unzipped
+                         else "완료 · 압축 못 풂" if unzip_failed
+                         else "완료 · 검증됨" if t.verified else "완료 · 검증 안 됨")
             q.setText(5, label)
             color = {"done": style.OK, "skipped": style.OK, "error": style.ERR, "waiting": style.WARN,
                      "offline": style.WARN, "canceled": style.MUTED,
                      "paused": style.MUTED, "queued": style.MUTED}.get(t.status, style.TEXT)
+            if t.status == "done" and not t.unzipped and t.note.startswith("압축"):
+                color = style.WARN
             q.setForeground(5, QColor(color))
             tip = t.dest + (f"\n{t.error}" if t.error else "") + (f"\n{t.note}" if t.note else "")
             if t.status == "done":
@@ -1704,8 +1713,14 @@ class MainWindow(QMainWindow):
                                else "크기만 확인했어요. 구글이 로그인 없는 공개 링크에는 검사값을 주지 않아요.\n"
                                     "구글 로그인 후 받으면 손상 검사까지 해요." if not t.md5
                                else "설정에서 손상 검사가 꺼져 있어요.")
+            elif t.status == "offline" and t.error.startswith("저장 위치"):
+                tip += "\n저장 위치(NAS, 외장 디스크)가 다시 연결되면 받은 곳부터 자동으로 이어받아요."
+            elif t.status == "offline" and t.error.startswith("구글 요청 제한"):
+                tip += "\n구글이 요청이 많다고 잠깐 막았어요. 속도를 줄이고 기다렸다가 자동으로 다시 받아요."
             elif t.status == "offline":
                 tip += "\n다시 연결되면 받은 곳부터 자동으로 이어받아요."
+            elif t.status == "unzipping":
+                tip += "\n다 받은 zip 을 풀고 있어요. 푼 파일을 확인한 뒤에만 zip 을 지워요."
             elif t.status == "moving":
                 tip += "\n내 PC 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
             if slow_disk:
@@ -1735,6 +1750,15 @@ class MainWindow(QMainWindow):
                 parts.append(f"약 {fmt_eta(left / spd)}")
         if spd > 1:
             parts.append(f"전체 {fmt_speed(spd)}")
+        slowed, rest, at_once = self.svc.manager.pace()
+        if slowed and (active or queued):
+            # 구글이 요청이 많다고 거절함: 자동으로 줄였다가 다시 올리는 중
+            parts.append(f"구글 요청 제한 · {rest}초 쉬는 중" if rest else f"구글 요청 제한 · 작은 파일 {at_once}개씩")
+            if not self._pace_told:
+                self._pace_told = True
+                self._toast("구글이 요청이 많다고 잠깐 막았어요. 속도를 줄였다가 자동으로 다시 올려요.")
+        elif not slowed:
+            self._pace_told = False
         if active:
             parts.append(f"진행 {active}")
         if queued:
@@ -1744,7 +1768,7 @@ class MainWindow(QMainWindow):
         self.total_lbl.setText(" · ".join(parts) or "받는 파일이 없어요")
         # 전체 진행률: 남은 파일이 있을 때 이번 목록 전체 기준
         size = sum(t.size or 0 for t in tasks if t.status != "canceled")
-        got = sum((t.size or 0) if t.status in ("done", "skipped", "verifying", "moving") else t.done_bytes
+        got = sum((t.size or 0) if t.status in ("done", "skipped") + AFTER else t.done_bytes
                   for t in tasks if t.status != "canceled")
         frac = got / size if size else 0.0
         self.dl_total.setVisible(bool(tasks))
@@ -1787,6 +1811,9 @@ class MainWindow(QMainWindow):
         a_resume = m.addAction("재개 / 다시 시도")
         a_cancel = m.addAction("취소 (받던 임시 파일 삭제)")
         a_open = m.addAction("폴더 열기")
+        zips = [t.uid for t in mine if t.status in ("done", "skipped") and t.dest.lower().endswith(".zip")
+                and not t.zip_removed]
+        a_unzip = m.addAction("압축 풀기") if zips else None
         m.addSeparator()
         a_rm = m.addAction("목록에서 삭제")
         act = m.exec(self.dl.viewport().mapToGlobal(pos))
@@ -1805,6 +1832,9 @@ class MainWindow(QMainWindow):
                 mgr.cancel(uids)
         elif act == a_open:
             self._open_folder(uids)
+        elif a_unzip is not None and act == a_unzip:
+            if not mgr.unzip(zips):
+                self._toast("zip 파일을 찾을 수 없어요", error=True)
         elif act == a_rm:
             if self._confirm_discard(uids, "삭제"):
                 mgr.remove(uids)
@@ -1938,7 +1968,8 @@ class MainWindow(QMainWindow):
         t = self.svc.manager.get(uids[0]) if uids else None
         if not t:
             return
-        if not reveal(t.dest):
+        # zip 을 풀고 지웠으면 풀린 폴더를 보여줌
+        if not reveal(t.unzipped if t.zip_removed and t.unzipped else t.dest):
             self._toast("저장 폴더를 찾을 수 없어요", error=True)
 
     # ================================================================ 종료

@@ -61,6 +61,46 @@ def selftest_player(path: str) -> int:
     return result[0]
 
 
+def selftest_unzip(folder: str) -> int:
+    """CI: 빌드된 exe 가 zip 을 풀 수 있는지. Windows 탐색기 방식(Deflate64)과 한글 이름(CP949)까지. 성공 0."""
+    import struct
+    import zlib
+
+    from . import unzip
+    result = 6
+    note = ""
+    try:
+        import inflate64
+        os.makedirs(folder, exist_ok=True)
+        files = {"촬영본_최종.mov".encode("cp949"): os.urandom(200_000) + b"A" * 800_000, b"memo.txt": b"hello" * 50}
+        body, central = b"", []
+        for name, data in files.items():
+            d = inflate64.Deflater()
+            comp = d.deflate(data) + d.flush()
+            crc = zlib.crc32(data)
+            central.append(struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 9, 0, 0x21, crc, len(comp),
+                                       len(data), len(name), 0, 0, 0, 0, 0, len(body)) + name)
+            body += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 9, 0, 0x21, crc, len(comp), len(data),
+                                len(name), 0) + name + comp
+        cd = b"".join(central)
+        zpath = os.path.join(folder, "셀프테스트.zip")
+        with open(zpath, "wb") as f:
+            f.write(body + cd + struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 2, 2, len(cd), len(body), 0))
+        res = unzip.extract(zpath, check=True)
+        got = {n: open(os.path.join(res.path, n), "rb").read() for n in os.listdir(res.path)}
+        want = {"촬영본_최종.mov": files["촬영본_최종.mov".encode("cp949")], "memo.txt": files[b"memo.txt"]}
+        result = 0 if got == want and res.checked and res.names_ok else 7
+        note = f"path={res.path} files={sorted(got)}"
+    except Exception as e:  # noqa: BLE001
+        note = repr(e)
+    try:
+        with open(os.path.join(folder, "selftest.txt"), "w", encoding="utf-8") as f:
+            f.write(f"result={result} {note}\n")
+    except OSError:
+        pass
+    return result
+
+
 def selftest_taskbar() -> int:
     """CI: 실제 Windows 창에서 작업 표시줄 진행률 호출이 되는지."""
     from PySide6.QtWidgets import QWidget
@@ -94,6 +134,8 @@ def dark_title(win) -> None:
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-player":
         return selftest_player(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-unzip":
+        return selftest_unzip(sys.argv[2])
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-update":
         return 0 if updater.apply(os.path.abspath(sys.argv[2])) else 4   # CI: 실제 교체·재실행 확인
     if sys.platform == "win32":

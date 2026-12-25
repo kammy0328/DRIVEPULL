@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.14.1"
+APP_VERSION = "0.15.0"
 
 
 def app_dir() -> Path:
@@ -53,6 +53,9 @@ class Settings:
     speed_limit_mb: int = 0          # 전체 속도 제한 (초당 MB, 0 = 제한 없음)
     stage_network: bool = False      # NAS(네트워크 드라이브)에 저장할 때 내 PC 임시 폴더에 먼저 받고 옮기기
     stage_dir: str = ""              # 그 임시 폴더
+    small_parallel: bool = True      # 작은 파일(32MB 이하)은 여러 개를 동시에 받기 (구글이 제한하면 자동으로 줄임)
+    unzip: bool = True               # 다 받은 zip 은 압축 풀기
+    unzip_delete: bool = True        # 다 풀고 푼 파일을 확인한 뒤 zip 파일 삭제
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""

@@ -71,6 +71,9 @@ class SettingsDialog(QDialog):
             box.setMinimumWidth(150)
         left.addLayout(form)
         self._auto_toggled(self.auto.isChecked())
+        self.small = check(left, "small_parallel", "작은 파일은 여러 개를 동시에 받기",
+                           "32MB 이하 파일은 '동시에 받을 파일 수'와 따로 6~10개를 같이 받아요 (사진, 스틸, 시퀀스 등).\n"
+                           "구글이 요청이 많다고 막으면 자동으로 줄이고 기다렸다가 다시 늘려요.")
         self.md5 = check(left, "verify_md5", "다 받으면 파일 손상 검사 (구글 로그인 필요)",
                          "드라이브의 검사값(MD5)과 비교해요. 로그인 없는 공개 링크는 구글이 검사값을 주지 않아서 크기만 확인해요.")
         self.quota = check(left, "quota_copy_fallback", "구글 제한에 걸리면 내 드라이브 임시 사본으로 받기",
@@ -78,6 +81,16 @@ class SettingsDialog(QDialog):
         self.resume = check(left, "resume_on_start", "앱을 켜면 받던 파일 이어받기",
                             "앱이나 PC가 꺼질 때 받고 있던 파일을 다음에 켰을 때 자동으로 이어받아요. 직접 멈춘 파일은 그대로 둬요.")
         self.cleanup = check(left, "cleanup_on_exit", "종료할 때 받다 만 파일을 지울지 묻기", "끄면 항상 남겨서 다음에 이어받아요")
+        self.unzip = check(left, "unzip", "zip 파일은 다 받으면 압축 풀기",
+                           "zip 옆에 풀어요. 한글 파일 이름과 Windows 탐색기로 압축한 큰 파일도 풀어요.\n"
+                           "암호가 걸렸거나 손상된 zip 은 그대로 둬요.")
+        self.unzip_del = check(left, "unzip_delete", "다 풀고 확인되면 zip 파일 삭제",
+                               "푼 파일을 디스크에서 다시 읽어 zip 안의 것과 같은지 확인한 뒤에만 지워요.\n"
+                               "하나라도 다르거나 못 풀면 zip 을 남겨요.")
+        self.unzip_del.setContentsMargins(0, 0, 0, 0)
+        self.unzip_del.setStyleSheet("margin-left: 22px;")
+        self.unzip.toggled.connect(self.unzip_del.setEnabled)
+        self.unzip_del.setEnabled(self.unzip.isChecked())
         left.addStretch(1)
 
         # ---- 오른쪽: 앱, 구글 연결
@@ -203,6 +216,9 @@ class SettingsDialog(QDialog):
         self.s.watch_in_tray = self.in_tray.isChecked()
         self.s.concurrent_files = self.files.value()
         self.s.verify_md5 = self.md5.isChecked()
+        self.s.small_parallel = self.small.isChecked()
+        self.s.unzip = self.unzip.isChecked()
+        self.s.unzip_delete = self.unzip_del.isChecked()
         self.s.quota_copy_fallback = self.quota.isChecked()
         self.s.api_key = self.key.text().strip()
         self.s.save()

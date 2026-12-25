@@ -120,6 +120,27 @@ w._show_limit()
 w._switch_page(1)
 w._refresh_downloads()
 shot("3b_download_limit")
+# 0.15: 저장 위치 끊김, 구글 요청 제한, zip 압축 풀기
+s.speed_limit_mb = 0
+w._show_limit()
+ts = svc.manager.tasks
+ts[1].error = "저장 위치에 닿지 않습니다: [WinError 64] 지정된 네트워크 이름을 더 이상 사용할 수 없습니다"
+ts[4].status, ts[4].error, ts[4].retry_at = "offline", "구글 요청 제한: 요청 제한 (429)", time.time() + 20
+ts[2].name = ts[2].dest = "비하인드_스틸.zip"
+ts[2].unzipped, ts[2].zip_removed, ts[2].note = "Y:\\2612_OMAKASE\\비하인드_스틸", True, "압축 풂: 파일 214개 → 비하인드_스틸 · 푼 파일을 확인하고 zip 파일 삭제"
+ts[3].name = ts[3].dest = "LUT_모음.zip"
+ts[3].note = "압축을 풀지 못함: 암호가 걸린 zip (zip 파일은 그대로 있어요)"
+ts[7].name = ts[7].dest = "A캠_프록시.zip"
+ts[7].status, ts[7].stage, ts[7].verify_bytes, ts[7].speed = "unzipping", "", int(9 * G * .55), 2.1e8
+svc.manager.pacer.hit()
+w.dl.clear()
+w._dl_rows.clear()
+w._dl_seen.clear()
+w._refresh_downloads()
+w.toast.anim.setCurrentTime(9999)
+shot("3c_download_015")
+w.toast.hide()
+svc.manager.pacer.hits = 0
 d = SettingsDialog(s, w)
 d.show()
 shot("5_settings", d)

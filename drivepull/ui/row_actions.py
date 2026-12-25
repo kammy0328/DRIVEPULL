@@ -18,7 +18,9 @@ OPEN = ("downloading", "starting", "verifying", "moving", "queued") + PARKED
 
 def actions_for(status: str) -> list:
     """자리 3개에 놓을 (동작, 아이콘, 설명). 없는 자리는 None."""
-    if status in OPEN:
+    if status == "unzipping":
+        first = ("toggle", "pause", "압축 풀기 멈춤 (zip 파일은 그대로)")
+    elif status in OPEN:
         first = ("toggle", "pause", "일시정지")
     elif status in ("done", "skipped"):
         first = ("toggle", "folder", "폴더 열기")
@@ -27,7 +29,7 @@ def actions_for(status: str) -> list:
     else:
         first = ("toggle", "play", "재개")
     cancel = ("cancel", "cancel", "취소 (받던 임시 파일 삭제)") if status in UNFINISHED else None
-    delete = ("delete", "trash", "목록에서 삭제 (받은 파일은 그대로)" if status in ("done", "skipped")
+    delete = ("delete", "trash", "목록에서 삭제 (받은 파일은 그대로)" if status in ("done", "skipped", "unzipping")
               else "목록에서 삭제 (받던 임시 파일도 삭제)")
     return [first, cancel, delete]
 

@@ -63,7 +63,9 @@ class History:
         with self.lock:
             self.data[fid] = {**signature(t.md5, None if t.source.get("export") else t.size,
                                           t.source.get("mod", "")),
-                              "name": t.name, "path": t.dest, "at": int(time.time())}
+                              "name": t.name, "at": int(time.time()),
+                              # zip 을 풀고 지웠으면 풀린 폴더를 기억 (기록에서 폴더를 열 수 있게)
+                              "path": t.unzipped if getattr(t, "zip_removed", False) and t.unzipped else t.dest}
             self.version += 1
             self._touched.add(fid)
             if self._timer is None:     # 작은 파일이 많아도 2초에 한 번만 저장
