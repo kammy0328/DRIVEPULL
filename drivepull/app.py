@@ -18,7 +18,6 @@ from .service import Service
 from .single import SingleInstance
 from .ui.main_window import MainWindow
 from .ui import style
-from .ui.style import SIDE
 
 
 def resource(name: str) -> str:
@@ -163,19 +162,8 @@ def selftest_taskbar() -> int:
 
 
 def dark_title(win) -> None:
-    """창 제목줄을 왼쪽 메뉴와 같은 색으로 (Windows 11, 이전 버전은 어두운 제목줄)."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        hwnd = ctypes.c_void_p(int(win.winId()))
-        rgb = SIDE.lstrip("#")
-        color = int(rgb[4:6] + rgb[2:4] + rgb[0:2], 16)      # COLORREF 는 BGR
-        for attr, val in ((20, 1), (35, color)):             # 어두운 제목줄, 제목줄 색
-            v = ctypes.c_int(val)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
-    except Exception:  # noqa: BLE001
-        pass
+    """창 제목줄을 바탕과 같은 색으로."""
+    style.title_bar(win)
 
 
 def main() -> int:

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit
 
 from . import style
 from .columns import Columns
-from .glass import Panel
+from .glass import EmptyState, Panel
 from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal
 
 FID = Qt.UserRole + 1
@@ -97,9 +97,7 @@ class HistoryPage(QWidget):
         self.tree.customContextMenuRequested.connect(self._menu)
         QShortcut(QKeySequence.Delete, self.tree, self.forget_selected, context=Qt.WidgetShortcut)
         v.addWidget(Panel(self.tree), 1)
-        self.empty = QLabel("")
-        self.empty.setObjectName("emptySub")
-        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty = EmptyState("history")
         v.addWidget(self.empty, 1)
         self.refresh()
 

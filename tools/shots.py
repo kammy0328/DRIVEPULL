@@ -178,7 +178,6 @@ if app.platformName() == "windows":
     box.addButton("남겨두기", QMessageBox.RejectRole)
     box.setDefaultButton(box.addButton("지우기", QMessageBox.AcceptRole))
     box.show()
-    dark_title(box)
     screen("9c_screen_ask")
     box.close()
     w._switch_page(0)

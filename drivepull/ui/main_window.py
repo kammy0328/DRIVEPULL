@@ -22,7 +22,7 @@ from ..service import Service
 from ..updater import Updater
 from . import style
 from .columns import Columns
-from .glass import Canvas, GlassFrame, Panel
+from .glass import Canvas, EmptyState, GlassFrame, Panel
 from .logo import LogoMark
 from .motion import DropOverlay, TabLine, Toast
 from .grid import ThumbGrid, fmt_when, info_text, sort_value
@@ -772,9 +772,7 @@ class MainWindow(QMainWindow):
         self.dl.itemDoubleClicked.connect(lambda it, _: self._open_folder([it.data(0, ITEM_ROLE)]))
         v.addWidget(Panel(self.dl), 1)
 
-        self.empty_dl = QLabel("받는 파일이 여기에 나와요\n파일 선택에서 받을 파일을 고르세요")
-        self.empty_dl.setObjectName("emptySub")
-        self.empty_dl.setAlignment(Qt.AlignCenter)
+        self.empty_dl = EmptyState("download", "받는 파일이 여기에 나와요\n파일 선택에서 받을 파일을 고르세요")
         v.addWidget(self.empty_dl, 1)
         return w
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import random
 
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient, QTransform)
 from PySide6.QtWidgets import QCheckBox, QFrame, QWidget
 
@@ -352,3 +352,49 @@ class Panel(GlassFrame):
             elif ev.type() == QEvent.HideToParent:
                 self.hide()
         return False
+
+
+class EmptyState(QWidget):
+    """빈 화면 안내: 동그란 유리판 위의 아이콘, 한 줄 제목, 그 아래 할 일. setText() 의 첫 줄이 제목이다."""
+    DISC = 60
+
+    def __init__(self, icon: str, text: str = "", parent=None):
+        super().__init__(parent)
+        self._icon = icon
+        self._text = ""
+        self.setMinimumHeight(170)
+        self.setText(text)
+
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str):
+        if text != self._text:
+            self._text = text
+            self.update()
+
+    def paintEvent(self, _):
+        from .widgets import make_icon
+        title, _sep, sub = self._text.partition("\n")
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        d = self.DISC
+        total = d + 18 + 24 + (8 + 20 * (sub.count("\n") + 1) if sub else 0)
+        cx, y = self.width() / 2, max(0.0, (self.height() - total) / 2 - 10)
+        disc = QRectF(cx - d / 2, y, d, d)
+        paint_glass(p, disc, d / 2, level=1.1, rim=1.0)
+        make_icon(self._icon, style.MUTED, 24).paint(p, disc.adjusted(18, 18, -18, -18).toRect())
+        f = QFont(self.font())
+        f.setPixelSize(17)
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.setPen(QColor(style.TEXT))
+        y += d + 18
+        p.drawText(QRectF(0, y, self.width(), 24), Qt.AlignHCenter | Qt.AlignVCenter, title)
+        if sub:
+            f.setPixelSize(13)
+            f.setWeight(QFont.Weight.Normal)
+            p.setFont(f)
+            p.setPen(QColor(style.MUTED))
+            p.drawText(QRectF(0, y + 24 + 8, self.width(), 20 * (sub.count("\n") + 1)),
+                       Qt.AlignHCenter | Qt.AlignTop, sub)

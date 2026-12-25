@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton, QS
 
 from . import style
 from .columns import Columns
-from .glass import Panel
+from .glass import EmptyState, Panel
 from .widgets import DOT_ROLE, NumDelegate, StatusDelegate, make_icon
 
 UID = Qt.UserRole + 1
@@ -107,9 +107,7 @@ class WatchPage(QWidget):
             self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self._open)
         v.addWidget(Panel(self.tree), 1)
-        self.empty = QLabel("아직 감시하는 링크가 없어요\n링크를 불러온 뒤 목록 위의 '감시 등록'을 누르세요")
-        self.empty.setObjectName("emptySub")
-        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty = EmptyState("watch", "아직 감시하는 링크가 없어요\n링크를 불러온 뒤 목록 위의 '감시 등록'을 누르세요")
         v.addWidget(self.empty, 1)
         self.timer = QTimer(self, interval=1000, timeout=self.refresh)
         self.refresh()

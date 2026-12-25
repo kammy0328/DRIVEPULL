@@ -325,15 +325,37 @@ def assets_dir() -> str:
     return os.path.join(base, "assets")
 
 
+def title_bar(win) -> None:
+    """창 제목줄을 바탕과 같은 색으로 (Windows 11. 그 전 버전은 어두운 제목줄까지만)."""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.c_void_p(int(win.winId()))
+        rgb = SIDE.lstrip("#")
+        color = int(rgb[4:6] + rgb[2:4] + rgb[0:2], 16)      # COLORREF 는 BGR
+        for attr, val in ((20, 1), (35, color)):             # 어두운 제목줄, 제목줄 색
+            v = ctypes.c_int(val)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _popup_filter():
     from PySide6.QtCore import QEvent, QObject, Qt
-    from PySide6.QtWidgets import QComboBox, QMenu, QStyledItemDelegate
+    from PySide6.QtWidgets import QComboBox, QDialog, QMainWindow, QMenu, QStyledItemDelegate
 
     class Popups(QObject):
         """메뉴와 펼친 목록의 창은 네모라서 둥근 테두리 밖 모서리에 바탕색이 남는다. 창 바탕을 투명하게 해서 없앤다."""
 
         def eventFilter(self, obj, ev):
-            if ev.type() != QEvent.Polish:
+            kind = ev.type()
+            if kind == QEvent.Show:
+                if isinstance(obj, (QDialog, QMainWindow)) and obj.isWindow():
+                    title_bar(obj)                 # 안내 창·설정 창의 제목줄도 본문과 같은 색으로
+                return False
+            if kind != QEvent.Polish:
                 return False
             if isinstance(obj, QMenu) or obj.metaObject().className() == "QComboBoxPrivateContainer":
                 obj.setWindowFlag(Qt.FramelessWindowHint, True)
