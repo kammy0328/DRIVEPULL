@@ -103,3 +103,19 @@ def test_batch_notice_mentions_zips_that_stayed(win, monkeypatch):
     win._batch = {a.uid, b.uid}
     win._notify_batch([a, b])
     assert "압축을 못 푼 zip 1개: locked.zip" in win._last_notice[1]
+
+
+def test_download_list_fits_the_smallest_window(win):
+    """창을 가장 작게 줄여도 다운로드 목록에 가로 스크롤이 생기지 않아야 한다."""
+    from PySide6.QtWidgets import QApplication
+    add(win, "a.mov", "queued")
+    win._switch_page(1)
+    win.resize(win.minimumSize())
+    win.show()
+    win._refresh_downloads()
+    for _ in range(5):
+        QApplication.processEvents()
+    hh = win.dl.header()
+    total = sum(hh.sectionSize(c) for c in range(win.dl.columnCount()))
+    assert total <= win.dl.viewport().width(), (total, win.dl.viewport().width())
+    win.hide()
