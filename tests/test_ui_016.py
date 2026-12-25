@@ -201,35 +201,22 @@ def test_message_boxes_use_our_icons_and_combo_popup_is_styled(app, tmp_path):
     assert "combobox-popup: 0" in qss
 
 
-def test_dark_gradients_are_dithered(app):
-    """어두운 그라데이션은 8비트 화면에서 동심원 줄무늬(밴딩)가 생긴다. 창 바탕과 유리판은 크기가 정해지면
-    알갱이를 섞은 그림으로 바뀌어 줄무늬가 없어야 한다 (색보정용 모니터에서 특히 잘 보임)."""
+def test_background_and_panels_have_no_gradient(app):
+    """바탕은 한 가지 색의 검정, 유리판과 단추도 한 가지 밝기 (그라데이션 배경을 쓰지 않음)."""
     from PySide6.QtGui import QColor
     from drivepull.ui.glass import Canvas, GlassFrame
-
-    def longest_run(im, y):
-        row = [QColor(im.pixel(x, y)).blue() for x in range(240, im.width())]
-        best = cur = 1
-        for a, b in zip(row, row[1:]):
-            cur = cur + 1 if a == b else 1
-            best = max(best, cur)
-        return best
     c = Canvas()
     c.resize(1240, 800)
-    c.show()
-    plain = longest_run(c.grab().toImage(), 60)             # 크기가 바뀌는 동안: 바로 그린 그림
-    assert c._settle.isActive()                             # 멈추면 고운 그림으로 바꿀 예약
-    c.bake()
-    smooth = longest_run(c.grab().toImage(), 60)
-    assert plain > 60 and smooth < plain / 2, (plain, smooth)
-    key = c._pm_key
-    c.resize(1000, 700)
-    assert c._key() != key and not c.grab().isNull()        # 크기가 바뀌면 예전 그림을 쓰지 않음
-    g = GlassFrame(18, 1.0)
-    g.resize(600, 500)
-    g.bake()
-    assert g._pm is not None and g._pm.hasAlphaChannel()    # 유리판은 반투명한 채로
-    c.hide()
+    im = c.grab().toImage()
+    seen = {QColor(im.pixel(x, y)).name() for x in range(0, 1240, 31) for y in range(0, 800, 23)}
+    assert seen == {style.CANVAS}, seen
+    g = GlassFrame(18, 1.0, c)
+    g.setGeometry(100, 100, 600, 500)
+    g.show()
+    im = c.grab().toImage()
+    inside = {QColor(im.pixel(400, y)).name() for y in range(110, 590, 7)}      # 테두리를 뺀 안쪽
+    assert len(inside) == 1 and inside != {style.CANVAS}, inside
+    assert "gradient" not in app.styleSheet()
 
 
 def test_hover_and_selection_cover_hand_painted_cells(win):

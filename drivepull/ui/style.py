@@ -1,8 +1,9 @@
 """색·모양·글꼴.
 
-검은 바탕 위에 반투명한 유리판(글래스)을 얹은 모양이다. 유리판은 흰색을 몇 %만 섞은 색이라
-바탕의 은은한 빛(포인트 색)이 비쳐 보인다. 포인트 색은 설정에서 고르고, 그 색은 주 버튼, 진행 막대,
-선택 표시에만 쓴다. '실버'를 고르면 전체가 무채색이 된다 (색보정 화면 옆에 둘 때).
+한 가지 색의 검은 바탕 위에 반투명한 유리판(글래스)을 얹은 모양이다. 바탕과 유리판, 단추에 그라데이션을
+쓰지 않는다. 유리판은 흰색을 몇 %만 섞은 한 가지 밝기이고, 위쪽 가장자리의 가는 빛 테두리로만 구분한다.
+포인트 색은 설정에서 고르고, 그 색은 주 버튼, 진행 막대, 선택 표시에만 쓴다. '실버'를 고르면 전체가
+무채색이 된다 (색보정 화면 옆에 둘 때).
 
 색 값은 "#AARRGGBB" 문자열이라 QColor() 와 스타일시트에 그대로 쓸 수 있다.
 """
@@ -51,7 +52,7 @@ ACCENTS = {
 }
 DEFAULT_ACCENT = "blue"
 accent = DEFAULT_ACCENT
-ACCENT = ACCENT_HI = TINT = ON_ACCENT = SELECT = GLOW = ""
+ACCENT = ACCENT_HI = TINT = ON_ACCENT = SELECT = ""
 
 
 def _alpha(color: str, a: float) -> str:
@@ -61,11 +62,10 @@ def _alpha(color: str, a: float) -> str:
 
 def use_accent(key: str) -> str:
     """포인트 색을 바꾼다. 바꾼 뒤에는 build_qss() 를 다시 적용해야 한다."""
-    global accent, ACCENT, ACCENT_HI, TINT, ON_ACCENT, SELECT, GLOW
+    global accent, ACCENT, ACCENT_HI, TINT, ON_ACCENT, SELECT
     accent = key if key in ACCENTS else DEFAULT_ACCENT
     _, ACCENT, ACCENT_HI, TINT, ON_ACCENT = ACCENTS[accent]
     SELECT = _alpha(ACCENT, 0.22 if accent != "silver" else 0.14)    # 선택한 줄
-    GLOW = ACCENT                                                    # 바탕에 비치는 빛
     return accent
 
 
@@ -118,9 +118,7 @@ def build_qss(check_svg: str) -> str:
         f"{folder}/{tail.replace('check', n, 1)}" for n in ("dash", "down", "right", "up", "ask", "info", "warn", "stop"))
     box = f"width: 16px; height: 16px; border-radius: 5px; border: 1px solid {LINE}; background: {GLASS};"
     focus = _alpha(TINT, 0.75)
-    primary = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {ACCENT_HI}, stop:1 {ACCENT})"
-    primary_hi = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {TINT}, stop:1 {ACCENT_HI})"
-    glass_btn = f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {GLASS_ON}, stop:1 {GLASS_HI})"
+    primary, primary_hi, glass_btn = ACCENT, ACCENT_HI, GLASS_HI      # 단추도 그라데이션 없이 한 가지 색
     return f"""
 * {{ font-family: {FONT_FAMILY}; font-size: {BASE_PX}px; color: {TEXT}; }}
 QMainWindow, QDialog, QMessageBox {{ background: {CANVAS}; }}
@@ -204,7 +202,7 @@ QPushButton#primary {{
     border: 1px solid {_alpha(ACCENT_HI, 0.9)}; border-top-color: {TINT}; border-radius: 12px;
 }}
 QPushButton#primary:hover {{ background: {primary_hi}; }}
-QPushButton#primary:pressed {{ background: {ACCENT}; }}
+QPushButton#primary:pressed {{ background: {_alpha(ACCENT, 0.82)}; }}
 QPushButton#primary:disabled {{ background: {GLASS}; color: {FAINT}; border-color: {HAIR}; }}
 QPushButton#ghost {{ background: transparent; border-color: transparent; color: {MUTED}; padding: 8px 11px; }}
 QPushButton#ghost:hover {{ color: {TEXT}; background: {GLASS_HI}; }}

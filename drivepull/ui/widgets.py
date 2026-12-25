@@ -7,7 +7,7 @@ import sys
 import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
 from . import motion, style
@@ -222,13 +222,8 @@ class ProgressDelegate(QStyledItemDelegate):
 
 
 def bar_brush(fill: QRectF, color: str | None = None):
-    """진행 막대 채움. 받는 중(포인트 색)은 왼쪽에서 오른쪽으로 밝아지는 그라데이션, 나머지는 상태 색."""
-    if color is not None:
-        return QColor(color)
-    g = QLinearGradient(fill.topLeft(), fill.topRight())
-    g.setColorAt(0.0, QColor(style.ACCENT))
-    g.setColorAt(1.0, QColor(style.TINT))
-    return g
+    """진행 막대 채움. 받는 중은 포인트 색, 나머지는 상태 색. 한 가지 색으로 채운다."""
+    return QColor(color if color is not None else style.ACCENT_HI)
 
 
 class StatusDelegate(QStyledItemDelegate):
