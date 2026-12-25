@@ -137,7 +137,8 @@ class SettingsDialog(QDialog):
             cid = cfg.get("installed", {}).get("client_id", "")
             self.client_lbl.setText(f"OAuth 클라이언트: {cid[:18]}…" if cid else "OAuth 클라이언트 설정됨")
         else:
-            self.client_lbl.setText("OAuth 클라이언트 없음 (로그인하려면 필요)")
+            self.client_lbl.setText("OAuth 클라이언트 없음")
+        self.client_lbl.setToolTip("구글 로그인에 필요해요. Google Cloud 에서 만든 데스크톱 앱 클라이언트 JSON 을 불러오세요.")
 
     def _import_client(self):
         p, _ = QFileDialog.getOpenFileName(self, "OAuth 클라이언트 JSON", "", "JSON (*.json)")
