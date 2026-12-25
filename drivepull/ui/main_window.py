@@ -49,6 +49,19 @@ LIMITS = (0, 10, 20, 50, 100)                # 속도 제한 바로 고르기 (�
 class FileItem(QTreeWidgetItem):
     """폴더는 항상 위, 이름은 숫자를 숫자로 비교 (A2 < A10)."""
 
+    def setData(self, col, role, value):
+        # 검색 중에 폴더를 체크하면 보이는 파일만 바뀐다 (검색에 안 걸린 파일까지 같이 선택되지 않게)
+        if (role == Qt.CheckStateRole and col == 0 and self.childCount()
+                and getattr(self.treeWidget(), "filtering", False)):
+            state = Qt.CheckState(value)
+            if state != Qt.PartiallyChecked:
+                for i in range(self.childCount()):
+                    c = self.child(i)
+                    if not c.isHidden() and c.flags() & Qt.ItemIsUserCheckable:
+                        c.setCheckState(0, state)
+                return
+        super().setData(col, role, value)
+
     def __lt__(self, other):
         tw = self.treeWidget()
         desc = tw.header().sortIndicatorOrder() == Qt.DescendingOrder if tw else False
@@ -172,6 +185,8 @@ class MainWindow(QMainWindow):
         self._prev_text = ""
         self._dl_reorder = False
         self._expired_told = False
+        from PySide6.QtWidgets import QApplication as _App
+        _App.instance().commitDataRequest.connect(self._session_ending)
         self.taskbar = Taskbar()
         self.loader = ThumbLoader(lambda: self.svc.auth.headers())
 
@@ -202,6 +217,19 @@ class MainWindow(QMainWindow):
             self.s.save()
         if not self.svc.manager.hold:
             QTimer.singleShot(0, self.auth_ready)
+
+    def _session_ending(self, *_):
+        """Windows 가 꺼지거나 로그아웃할 때: 창 닫기 절차 없이 바로 끝나므로 지금 상태를 저장해 둔다.
+        받던 파일은 "받는 중"으로 남아서 다음에 켜면 이어받는다."""
+        try:
+            self.svc.manager.save_queue()
+            self.svc.history.save()
+            self.svc.watcher.save()
+            self.s.window_geometry = bytes(self.saveGeometry().toHex()).decode()
+            self.s.save()
+            log.info("Windows 종료·로그아웃: 상태 저장")
+        except Exception:  # noqa: BLE001
+            pass
 
     def auth_ready(self):
         """저장된 로그인 확인이 끝남: 계정 표시를 갱신하고, 지난번에 받던 파일을 이어받는다."""
@@ -386,6 +414,7 @@ class MainWindow(QMainWindow):
 
     def _open_recent_links(self):
         m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
         m.setToolTipsVisible(True)
         fm = m.fontMetrics()
         for x in self._recent_links():
@@ -644,6 +673,7 @@ class MainWindow(QMainWindow):
 
     def _open_recent(self):
         m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
         for d in self._recent_dirs():
             m.addAction(d.replace("&", "&&"), lambda x=d: self._use_dest(x))
         self._menu_above(m, self.recent_btn)
@@ -807,6 +837,7 @@ class MainWindow(QMainWindow):
 
     def _limit_menu(self):
         m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
         cur = int(self.s.speed_limit_mb or 0)
         for n in sorted(set(LIMITS) | {cur}):
             a = m.addAction(f"{n} MB/s" if n else "제한 없음", lambda v=n: self._set_limit(v))
@@ -1248,11 +1279,16 @@ class MainWindow(QMainWindow):
         unknown = sum(1 for it, _ in sel if it.size is None)
         if sel:
             extra = f" (+{unknown}개 용량 확인 중)" if unknown and self.root_item and self.root_item.mode == "public" else ""
+            if getattr(self.tree, "filtering", False):
+                hidden = sum(1 for q, it in self._iter_file_items()
+                             if q.isHidden() and q.checkState(0) == Qt.Checked and not it.unsupported)
+                extra += f" (검색에 안 보이는 {hidden:,}개 포함)" if hidden else ""
             self.sel_lbl.setText(f"{len(sel):,}개 선택 · {fmt_size(total)}{extra}")
         else:
             self.sel_lbl.setText("선택 없음" if self.root_item else "")
         self.start_btn.setEnabled(bool(sel))
-        can = [q for q, it in self._iter_file_items() if q.flags() & Qt.ItemIsUserCheckable]
+        can = [q for q, it in self._iter_file_items() if q.flags() & Qt.ItemIsUserCheckable
+               and not (getattr(self.tree, "filtering", False) and q.isHidden())]
         self._all_on = bool(can) and all(q.checkState(0) == Qt.Checked for q in can)
         self.all_btn.setText("선택 해제" if self._all_on else "전체 선택")
         self.grid.refresh_checks()
@@ -1343,10 +1379,9 @@ class MainWindow(QMainWindow):
     def play_item(self, q: QTreeWidgetItem):
         it = q.data(0, ITEM_ROLE)
         if it is not None and it.blocked:
-            from PySide6.QtCore import QUrl
-            from PySide6.QtGui import QDesktopServices
-            QDesktopServices.openUrl(QUrl(f"https://drive.google.com/file/d/{it.id}/view"))
-            self._toast("다운로드가 막힌 파일이라 드라이브 미리보기를 브라우저로 열었어요")
+            from .preview import show_blocked
+            self._toast("다운로드가 막힌 파일이라 드라이브 미리보기 창으로 열었어요" if show_blocked(it.id, it.resource_key)
+                        else "다운로드가 막힌 파일이라 드라이브 미리보기를 브라우저로 열었어요")
             return
         try:
             from ..stream import StreamServer
@@ -1402,6 +1437,9 @@ class MainWindow(QMainWindow):
     def _apply_filter(self, text: str):
         self.grid.set_filter(text)
         text = text.strip().lower()
+        self.tree.filtering = bool(text)
+        self.all_btn.setToolTip("검색 중에는 보이는 파일만 선택해요" if text else "")
+        self._summary_timer.start()
 
         def rec(q: QTreeWidgetItem) -> bool:
             it: DriveItem = q.data(0, ITEM_ROLE)
@@ -1679,7 +1717,8 @@ class MainWindow(QMainWindow):
                 label = f"구글 제한 · {left}분 후 재시도"
             elif t.status == "offline":
                 left = max(0, int(t.retry_at - time.time()))
-                label = f"연결 끊김 · {left}초 후 재시도" if left < 90 else f"연결 끊김 · {left // 60 + 1}분 후 재시도"
+                why = "구글 응답 없음" if t.error.startswith("구글") else "연결 끊김"
+                label = f"{why} · {left}초 후 재시도" if left < 90 else f"{why} · {left // 60 + 1}분 후 재시도"
             elif t.status == "done":
                 label = "완료 · 검증됨" if t.verified else "완료 · 검증 안 됨"
             q.setText(5, label)
@@ -1694,7 +1733,7 @@ class MainWindow(QMainWindow):
                                     "구글 로그인 후 받으면 손상 검사까지 해요." if not t.md5
                                else "설정에서 손상 검사가 꺼져 있어요.")
             elif t.status == "offline":
-                tip += "\n인터넷이 다시 연결되면 받은 곳부터 자동으로 이어받아요."
+                tip += "\n다시 연결되면 받은 곳부터 자동으로 이어받아요."
             elif t.status == "moving":
                 tip += "\n내 PC 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
             if slow_disk:
@@ -1741,7 +1780,7 @@ class MainWindow(QMainWindow):
         self.side_stat.setVisible(active > 0 or bool(parked))
         self.side_bar.set_value(frac)
         self.side_lbl.setText(f"{frac * 100:.0f}%" + (f" · {fmt_speed(spd)}" if spd > 1 else "") if active
-                              else "연결 끊김 · 자동 재시도" if parked == "offline" else "구글 제한 · 대기 중")
+                              else "자동으로 다시 시도 중" if parked == "offline" else "구글 제한 · 대기 중")
         for b in self.dl_tools:
             b.setVisible(bool(tasks))
         self.clear_btn.setVisible(any(t.status in ("done", "skipped", "canceled") for t in tasks))

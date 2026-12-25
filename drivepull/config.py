@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.13.0"
+APP_VERSION = "0.14.0"
 
 
 def app_dir() -> Path:

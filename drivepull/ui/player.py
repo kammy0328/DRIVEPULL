@@ -293,9 +293,9 @@ class PlayerDialog(QDialog):
             self._show_overlay(f"재생할 수 없어요: {detail}", spinning=False, web=True)
 
     def _open_web(self):
-        from PySide6.QtGui import QDesktopServices
         if self.item is not None:
-            QDesktopServices.openUrl(QUrl(f"https://drive.google.com/file/d/{self.item.id}/view"))
+            from .preview import show_blocked
+            show_blocked(self.item.id, getattr(self.item, "resource_key", ""))
 
     def _show_overlay(self, text: str, spinning: bool = True, web: bool = False):
         self.web_btn.setVisible(web)

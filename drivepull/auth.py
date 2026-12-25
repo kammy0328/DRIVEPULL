@@ -20,6 +20,11 @@ class LoginExpired(Exception):
 def _kind(e: BaseException) -> str:
     return type(e).__name__ if (type(e).__module__ or "").startswith("google.auth") else ""
 
+
+def _expired(e: BaseException) -> bool:
+    """로그인이 정말 만료·취소된 것인지. 구글 서버가 잠깐 오류를 낸 것(retryable)은 만료가 아니다."""
+    return _kind(e) == "RefreshError" and not getattr(e, "retryable", False)
+
 SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",  # 공유받은 파일 목록·다운로드
     "https://www.googleapis.com/auth/drive.file",      # 할당량 초과 시 내 드라이브에 임시 사본 생성·삭제
@@ -101,10 +106,11 @@ class GoogleAuth:
         try:
             self._ensure_valid()
         except Exception as e:  # noqa: BLE001
-            if _kind(e) == "RefreshError":
+            if _expired(e) or isinstance(e, LoginExpired):
                 log.warning("로그인 만료: %s", e)
                 self.creds = None
                 self.expired = True
+                self._forget()        # 한 번 알리면 됨: 다음에 켤 때는 그냥 로그아웃 상태
                 return False
             log.info("로그인 확인을 나중으로 미룸 (인터넷 연결 없음): %s", e)
             return True          # 인터넷이 없을 뿐: 로그인은 유지하고 연결되면 다시 확인
@@ -136,22 +142,28 @@ class GoogleAuth:
 
     def logout(self) -> None:
         with self._lock:
-            if self.creds is not None and getattr(self.creds, "token", None):
-                try:
-                    requests.post("https://oauth2.googleapis.com/revoke",
-                                  params={"token": self.creds.token}, timeout=10)
-                except requests.RequestException:
-                    pass
+            token = getattr(self.creds, "token", None) if self.creds is not None else None
+            if token:       # 구글 쪽 권한 취소는 뒤에서 (인터넷이 느리거나 없을 때 화면이 멈추지 않게)
+                def revoke():
+                    try:
+                        requests.post("https://oauth2.googleapis.com/revoke", params={"token": token}, timeout=10)
+                    except requests.RequestException:
+                        pass
+                threading.Thread(target=revoke, daemon=True).start()
             self.creds = None
             self.email = ""
             self.name = ""
             self.expired = False
-            for p in (TOKEN_PATH, LEGACY_TOKEN_PATH):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            self._forget()
         log.info("구글 로그아웃")
+
+    @staticmethod
+    def _forget() -> None:
+        for p in (TOKEN_PATH, LEGACY_TOKEN_PATH):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
     def _save(self) -> None:
         """암호화해서 저장하고, 예전 버전이 남긴 평문 파일은 지운다."""
@@ -185,7 +197,7 @@ class GoogleAuth:
             try:
                 self._ensure_valid()
             except Exception as e:  # noqa: BLE001
-                if _kind(e) == "RefreshError":
+                if _expired(e):
                     log.warning("로그인 만료: %s", e)
                     self.expired = True
                     raise LoginExpired() from e
@@ -200,7 +212,7 @@ class GoogleAuth:
             try:
                 self.creds.refresh(Request())
             except Exception as e:  # noqa: BLE001
-                if _kind(e) == "RefreshError":
+                if _expired(e):
                     log.warning("로그인 만료: %s", e)
                     self.expired = True
                     raise LoginExpired() from e

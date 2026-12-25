@@ -57,6 +57,13 @@ def is_network_error(e: BaseException) -> bool:
     return type(e).__name__ == "TransportError" and (type(e).__module__ or "").startswith("google.auth")
 
 
+def net_error(e: BaseException) -> NetworkError:
+    """재시도 한도까지 실패한 원인을 구분해서 알려준다: 인터넷이 끊긴 것인지, 구글 서버가 거절·지연한 것인지."""
+    if isinstance(e, requests.RequestException) or getattr(e, "conn", False):
+        return NetworkError(f"연결이 끊겼습니다: {e}")
+    return NetworkError(f"구글 서버가 응답하지 않습니다: {e}")
+
+
 class RateLimiter:
     """전체 다운로드 속도 제한. 모든 연결이 같이 쓴다. rate() 가 0 이면 제한 없음."""
 
@@ -83,10 +90,11 @@ class RateLimiter:
 class TransientError(Exception):
     """재시도할 만한 일시적 오류 (429, 5xx 등)."""
 
-    def __init__(self, msg: str, wait: float | None = None, throttle: bool = False):
+    def __init__(self, msg: str, wait: float | None = None, throttle: bool = False, conn: bool = False):
         super().__init__(msg)
         self.wait = wait
         self.throttle = throttle   # 구글 요청 제한 (자동 조절이 연결을 줄이는 신호)
+        self.conn = conn           # 서버까지 가지도 못함 (인터넷 끊김)
 
 
 @dataclass
@@ -573,8 +581,7 @@ class SegmentedDownload:
                     attempt += 1
                     if attempt > self.max_retry:
                         disk = isinstance(e, OSError) and not isinstance(e, requests.RequestException)
-                        self._fail(DownloadError(f"저장 위치에 쓸 수 없습니다: {e}") if disk
-                                   else NetworkError(f"연결이 끊겼습니다: {e}"))
+                        self._fail(DownloadError(f"저장 위치에 쓸 수 없습니다: {e}") if disk else net_error(e))
                         return False
                     wait = getattr(e, "wait", None) or min(30.0, 1.5 ** attempt) + random.random()
                     self.stop.wait(wait)
@@ -649,7 +656,7 @@ class SegmentedDownload:
             except (TransientError, requests.RequestException) as e:
                 attempt += 1
                 if attempt > MAX_RETRY:
-                    raise NetworkError(f"연결이 끊겼습니다: {e}")
+                    raise net_error(e)
                 self._single_done = 0
                 if self.stop.wait(min(30.0, 1.5 ** attempt)):
                     return False
@@ -849,7 +856,7 @@ class SegmentedDownload:
             except (TransientError, requests.RequestException) as e:
                 attempt += 1
                 if attempt > 5:
-                    raise NetworkError(f"연결이 끊겼습니다: {e}")
+                    raise net_error(e)
                 if self.stop.wait(min(20.0, 2 ** attempt)):
                     return None
 
@@ -964,6 +971,7 @@ class DownloadManager:
         self.hold = False                 # True 인 동안은 새로 시작하지 않음 (앱 시작 직후 로그인 확인 전)
         self.interrupted: list[str] = []  # 지난번 앱이 꺼질 때 받는 중이던 작업
         self._urgent: set[str] = set()    # 먼저 받기: 동시 받기 수와 상관없이 바로 시작
+        self._resume_next: set[str] = set()   # 앱을 끄는 순간 받고 있던 작업: 다음에 켜면 이어받게 저장
         self.limiter = RateLimiter(lambda: max(0, int(getattr(self.settings, "speed_limit_mb", 0) or 0)) * 1e6)
         self._quit = threading.Event()
         self._wake = threading.Event()
@@ -1154,7 +1162,14 @@ class DownloadManager:
         if not self.queue_path:
             return
         with self.lock:
-            data = [t.to_dict() for t in self.tasks]
+            # 앱이 꺼지면서 멈춘 작업과 아직 이어받기를 시작하지 못한 작업은 "받는 중이었음"으로 남긴다
+            again = self._resume_next | set(self.interrupted)
+            data = []
+            for t in self.tasks:
+                d = t.to_dict()
+                if t.uid in again and d["status"] == "paused":
+                    d["status"] = "queued"
+                data.append(d)
             self._dirty = False
         tmp = str(self.queue_path) + ".tmp"
         try:
@@ -1237,7 +1252,7 @@ class DownloadManager:
                         t.done_bytes = dl.done_bytes()
                         t.connections = dl.active_workers - dl._retiring
                     last_stat = now
-            if self._dirty or now - last_save > 5:
+            if self._dirty or (self._running and now - last_save > 5):    # 받는 게 없을 땐 디스크에 쓰지 않음
                 self.save_queue()
                 last_save = now
 
@@ -1377,6 +1392,7 @@ class DownloadManager:
             running = list(self._running.items())
             for uid, (_, stop, _) in running:
                 self._want[uid] = "pause"
+                self._resume_next.add(uid)
                 stop.set()
         end = time.monotonic() + timeout
         for _, (th, _, _) in running:
