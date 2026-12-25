@@ -27,6 +27,20 @@ def drive_key(path: str) -> str:
         return "?"
 
 
+def is_network_path(path: str) -> bool:
+    """NAS 같은 네트워크 위치인지 (\\\\서버\\공유 경로, 네트워크 드라이브로 연결한 드라이브 문자)."""
+    if sys.platform != "win32" or not path:
+        return False
+    ap = os.path.abspath(path)
+    if ap.startswith("\\\\"):
+        return not ap.startswith("\\\\?\\") or ap.upper().startswith("\\\\?\\UNC\\")
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(ap)[0] + "\\") == 4      # DRIVE_REMOTE
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def free_bytes(path: str) -> Optional[int]:
     try:
         return shutil.disk_usage(existing_parent(path)).free
@@ -66,14 +80,23 @@ def shortage(new_tasks: Iterable, pending_tasks: Iterable = ()) -> list[tuple[st
     """공간이 모자란 드라이브 목록 [(경로, 필요, 남음)]. 이미 받고 있는 작업이 쓸 공간도 합친다."""
     need: dict[str, int] = {}
     where: dict[str, str] = {}
+
+    def parts(t):
+        """(경로, 필요한 공간). 임시 폴더를 거치는 작업은 임시 폴더에 받을 만큼, 저장 위치에 파일 전체만큼."""
+        if getattr(t, "stage", ""):
+            return [(t.stage, need_bytes(t)), (t.dest, t.size or 0)]
+        return [(t.dest, need_bytes(t))]
+
     for t in new_tasks:
-        k = drive_key(t.dest)
-        need[k] = need.get(k, 0) + need_bytes(t)
-        where.setdefault(k, t.dest)
+        for path, n in parts(t):
+            k = drive_key(path)
+            need[k] = need.get(k, 0) + n
+            where.setdefault(k, path)
     for t in pending_tasks:
-        k = drive_key(t.dest)
-        if k in need:
-            need[k] += need_bytes(t)
+        for path, n in parts(t):
+            k = drive_key(path)
+            if k in need:
+                need[k] += n
     out = []
     for k, n in need.items():
         free = free_bytes(where[k])

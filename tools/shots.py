@@ -94,13 +94,18 @@ w.toast.hide()
 w._set_view(1)
 shot("2c_grid")
 w._set_view(0)
-rows = (("downloading", .4), ("offline", .3), ("done", 1), ("done", 1), ("error", .2), ("queued", 0), ("paused", .6))
-names += ["B001_C010_1201.mov", "B002_C011_1201.mov"]
+rows = (("downloading", .4), ("offline", .3), ("done", 1), ("done", 1), ("error", .2), ("queued", 0), ("paused", .6),
+        ("moving", 1), ("downloading", .7))
+names += ["B001_C010_1201.mov", "B002_C011_1201.mov", "B003_C012_1201.mov", "B004_C013_1201.mov"]
 for i, (st, done) in enumerate(rows):
     t = Task(name=names[i], dest=names[i], source={"id": str(i)}, size=9 * G)
     t.status, t.done_bytes = st, int(9 * G * done)
     t.verified, t.retry_at = i == 2, time.time() + 41
     t.speed, t.connections, t.error = (1.1e8, 16, "") if st == "downloading" else (0, 0, "디스크 공간 부족")
+    if st == "moving":
+        t.verify_bytes, t.speed, t.stage = int(9 * G * .35), 1.05e8, "D:\\임시"
+    if i == 8:
+        t.disk_wait, t.speed, t.connections = 0.82, 4.1e7, 8
     svc.manager.tasks.append(t)
 w._switch_page(1)
 w._refresh_downloads()

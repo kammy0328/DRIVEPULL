@@ -124,10 +124,10 @@ class ProgressDelegate(QStyledItemDelegate):
 
     COLORS = {
         "done": style.OK, "skipped": style.OK, "error": style.ERR, "paused": "#707070",
-        "verifying": style.WARN, "waiting": style.WARN, "offline": style.WARN,
+        "verifying": style.WARN, "moving": style.WARN, "waiting": style.WARN, "offline": style.WARN,
     }
 
-    MOVING = ("downloading", "starting", "verifying")
+    MOVING = ("downloading", "starting", "verifying", "moving")
 
     def __init__(self, view):
         super().__init__(view)

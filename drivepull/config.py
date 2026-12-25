@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.12.0"
+APP_VERSION = "0.13.0"
 
 
 def app_dir() -> Path:
@@ -51,6 +51,8 @@ class Settings:
     watch_in_tray: bool = False      # 감시 중이면 창을 닫아도 트레이에서 계속
     resume_on_start: bool = True     # 앱을 켜면 받던 파일을 이어받기
     speed_limit_mb: int = 0          # 전체 속도 제한 (초당 MB, 0 = 제한 없음)
+    stage_network: bool = False      # NAS(네트워크 드라이브)에 저장할 때 내 PC 임시 폴더에 먼저 받고 옮기기
+    stage_dir: str = ""              # 그 임시 폴더
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFile
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..config import APP_VERSION, Settings
+from ..disk import is_network_path
 from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
 from ..engine import PARKED, STATUS_LABEL, UNFINISHED
@@ -39,7 +40,8 @@ SORT_KEYS = [("name", "이름"), ("size", "크기"), ("type", "종류"), ("modif
              ("uploaded", "업로드")]
 SORT_COLS = {"name": 0, "info": 1, "size": 2, "type": 3, "modified": 4, "uploaded": 5}
 COL_KEYS = {v: k for k, v in SORT_COLS.items()}
-RUNNING = ("downloading", "starting", "verifying")
+RUNNING = ("downloading", "starting", "verifying", "moving")
+SLOW_DISK = 0.6          # 연결들이 기다린 시간 중 저장이 이만큼을 넘으면 저장 위치가 병목
 OPEN = RUNNING + ("queued",) + PARKED        # 받고 있거나 곧 받을 상태
 LIMITS = (0, 10, 20, 50, 100)                # 속도 제한 바로 고르기 (초당 MB)
 
@@ -1644,27 +1646,31 @@ class MainWindow(QMainWindow):
                 acts.clicked.connect(self._row_action)
                 self.dl.setItemWidget(q, 6, acts)
             prog = (t.done_bytes / t.size) if t.size else (1.0 if t.status in ("done", "skipped") else 0.0)
-            if t.status == "verifying" and t.size:
+            if t.status in ("verifying", "moving") and t.size:
                 prog = t.verify_bytes / t.size
             q.setData(2, PROGRESS_ROLE, prog)
             q.setData(2, STATUS_ROLE, t.status)
             q.setData(1, SORT_ROLE, t.size or 0)
             q.setData(2, SORT_ROLE, round(prog, 3))
             q.setData(3, SORT_ROLE, round(t.speed / 1e5))
-            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "offline", "waiting", "queued", "paused",
+            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "moving", "offline", "waiting", "queued", "paused",
                                      "error", "canceled", "done", "skipped"].index(t.status)
                       if t.status in STATUS_LABEL else 99)
             w = self.dl.itemWidget(q, 6)
             if isinstance(w, RowActions):
                 w.set_status(t.status)
             q.setText(1, fmt_size(t.size))
-            running = t.status in ("downloading", "starting", "verifying")
+            running = t.status in RUNNING
             q.setText(3, fmt_speed(t.speed) if running else "")
-            eta = ((t.size - t.done_bytes) / t.speed) if (running and t.size and t.speed > 1) else None
+            left_bytes = (t.size - (t.verify_bytes if t.status == "moving" else t.done_bytes)) if t.size else 0
+            eta = (left_bytes / t.speed) if (running and t.size and t.speed > 1) else None
             q.setText(4, fmt_eta(eta))
             q.setData(4, SORT_ROLE, int(eta) if eta else 10 ** 9)
             label = STATUS_LABEL.get(t.status, t.status)
-            if t.status == "downloading" and t.connections:
+            slow_disk = t.status == "downloading" and t.disk_wait >= SLOW_DISK
+            if slow_disk:
+                label = f"{label} · 저장 위치가 느림"
+            elif t.status == "downloading" and t.connections:
                 label = f"{label} · {t.connections}연결"
             if t.status == "error":
                 label = "오류: " + (t.error.split(".")[0].split(" (")[0] if t.error else "")
@@ -1689,6 +1695,12 @@ class MainWindow(QMainWindow):
                                else "설정에서 손상 검사가 꺼져 있어요.")
             elif t.status == "offline":
                 tip += "\n인터넷이 다시 연결되면 받은 곳부터 자동으로 이어받아요."
+            elif t.status == "moving":
+                tip += "\n내 PC 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
+            if slow_disk:
+                tip += (f"\n저장 위치가 받는 속도를 못 따라가고 있어요 (기다린 시간의 {t.disk_wait * 100:.0f}%가 저장)."
+                        + ("\nNAS에 저장하는 중이면 설정의 'NAS에 저장할 때 내 PC에 먼저 받고 옮기기'를 켜 보세요."
+                           if not t.stage and is_network_path(t.dest) else ""))
             q.setToolTip(0, tip)
             q.setToolTip(5, tip)
             if running:
@@ -1720,7 +1732,7 @@ class MainWindow(QMainWindow):
         self.total_lbl.setText(" · ".join(parts) or "받는 파일이 없어요")
         # 전체 진행률: 남은 파일이 있을 때 이번 목록 전체 기준
         size = sum(t.size or 0 for t in tasks if t.status != "canceled")
-        got = sum((t.size or 0) if t.status in ("done", "skipped", "verifying") else t.done_bytes
+        got = sum((t.size or 0) if t.status in ("done", "skipped", "verifying", "moving") else t.done_bytes
                   for t in tasks if t.status != "canceled")
         frac = got / size if size else 0.0
         self.dl_total.setVisible(bool(tasks))
