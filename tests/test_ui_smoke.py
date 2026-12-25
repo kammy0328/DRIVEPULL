@@ -206,3 +206,114 @@ def test_details_fill_in_later(win):
     win._on_size(it.id, it.size)
     assert q.text(1) == "3840×2160 · 0:15" and q.text(4) == "2025-11-03" and q.text(5).startswith("2025-11-1")
     assert q.checkState(0) == Qt.Checked and win.all_btn.text() == "선택 해제"
+
+
+# ---------------------------------------------------------------- 0.12
+def _task(name, status, **k):
+    from drivepull.engine import Task
+    t = Task(name=name, dest=name, source={"id": name}, size=100, status=status)
+    for a, v in k.items():
+        setattr(t, a, v)
+    return t
+
+
+def _status(win, t):
+    return win._dl_rows[t.uid].text(5)
+
+
+def test_download_states_are_spelled_out(win):
+    import time
+    ts = [_task("a", "offline", retry_at=time.time() + 30, done_bytes=40), _task("b", "done", verified=True),
+          _task("c", "done"), _task("d", "downloading", done_bytes=50)]
+    win.svc.manager.tasks.extend(ts)
+    win._refresh_downloads()
+    assert _status(win, ts[0]).startswith("연결 끊김 · ") and "재시도" in _status(win, ts[0])
+    assert _status(win, ts[1]) == "완료 · 검증됨" and _status(win, ts[2]) == "완료 · 검증 안 됨"
+    assert "검사값" in win._dl_rows[ts[2].uid].toolTip(5)
+    assert win.windowTitle().endswith("% · Drivepull") and win.all_toggle.text() == "모두 일시정지"
+    assert win.seg_dl.count() == 2                           # 끊겨서 기다리는 것도 받는 중으로 셈
+    ts[3].status = "paused"
+    win._refresh_downloads()
+    assert not win.side_stat.isHidden() and win.side_lbl.text().startswith("연결 끊김")    # 다른 화면에서도 보이게
+    ts[3].status = "queued"                                  # (실제로 돌고 있는 작업이 아니라서 대기로 바꿔 둠)
+    win._toggle_all()
+    assert ts[0].status == ts[3].status == "paused"
+    assert win.all_toggle.text() == "모두 재개" and win.windowTitle() == "Drivepull"
+    win._toggle_all()
+    assert ts[0].status == "queued"
+
+
+def test_interrupted_downloads_resume_after_login_check(win):
+    mgr = win.svc.manager
+    a, b = _task("a", "paused"), _task("b", "paused")
+    mgr.tasks.extend([a, b])
+    mgr.interrupted = [a.uid]
+    mgr.hold = True
+    win.auth_ready()
+    assert a.status == "queued" and b.status == "paused" and not mgr.hold     # 직접 멈춘 b 는 그대로
+    assert win.pages.currentIndex() == 1
+    c = _task("c", "paused")
+    mgr.tasks.append(c)
+    mgr.interrupted = [c.uid]
+    win.s.resume_on_start = False
+    win.s.cleanup_on_exit = False
+    win.auth_ready()
+    assert c.status == "paused"
+
+
+def test_first_moves_row_to_top(win):
+    ts = [_task(n, "queued") for n in "abc"]
+    win.svc.manager.tasks.extend(ts)
+    win._refresh_downloads()
+    assert win.dl.topLevelItem(0).text(0) == "a"
+    win.svc.manager.prioritize([ts[2].uid])
+    win._dl_reorder = True
+    win._refresh_downloads()
+    assert [win.dl.topLevelItem(i).text(0) for i in range(3)] == ["c", "a", "b"]
+    assert win.dl.itemWidget(win.dl.topLevelItem(0), 6) is not None
+
+
+def test_recent_links_and_history_page(win, tmp_path):
+    assert win.links_btn.isHidden() and win.recent_box.isHidden()
+    _load(win)
+    _load(win, "other")
+    _load(win)
+    rec = win.s.extra["recent_links"]
+    assert [x["url"][-1] for x in rec] == ["r", "r"[:0] + "other"[-1]] and rec[0]["n"] == 1    # 같은 링크는 한 번만, 최근 것이 위
+    assert not win.links_btn.isHidden() and win.recent_box.layout().count() == 3
+    win._forget_link(rec[1]["url"])
+    assert len(win.s.extra["recent_links"]) == 1
+    # 받은 기록
+    f = tmp_path / "a.mov"
+    f.write_bytes(b"x")
+    win.svc.history.record(_task("a.mov", "done", dest=str(f), source={"id": "r1"}, size=10))
+    win._switch_page(3)
+    page = win.history_page
+    page.refresh()
+    assert page.tree.topLevelItemCount() == 1 and page.tree.topLevelItem(0).text(3) == str(tmp_path)
+    q, it = next(win._iter_file_items())
+    win._sync_received()
+    assert it.received == "received"
+    page.search.setText("없는 이름")
+    page.refresh(force=True)
+    assert page.tree.topLevelItemCount() == 0 and "검색" in page.empty.text()
+    page.search.setText("")
+    page.refresh(force=True)
+    page.tree.topLevelItem(0).setSelected(True)
+    page.forget_selected()
+    win._sync_received()
+    assert page.tree.topLevelItemCount() == 0 and it.received == "" and f.exists()      # 파일은 그대로
+
+
+def test_speed_limit_button(win):
+    win._set_limit(30)
+    assert win.s.speed_limit_mb == 30 and win.limit_btn.text().strip() == "제한 30 MB/s"
+    assert win.svc.manager.limiter.rate() == 30e6
+    win._set_limit(0)
+    assert win.limit_btn.text().strip() == "속도 제한" and win.svc.manager.limiter.rate() == 0
+
+
+def test_expired_login_shows_in_account_button(win):
+    win.svc.auth.expired = True
+    win._refresh_downloads()
+    assert win.account_btn.text().strip() == "다시 로그인 필요" and "만료" in win.toast.text()

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import math
+import os
+import subprocess
+import sys
+import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -28,6 +32,43 @@ def fmt_speed(bps: float) -> str:
     if bps <= 1:
         return ""
     return fmt_size(bps) + "/s"
+
+
+def fmt_ago(ts: float) -> str:
+    """얼마 전인지. 일주일이 넘으면 날짜."""
+    if not ts:
+        return ""
+    s = int(time.time() - ts)
+    if s < 60:
+        return "방금"
+    if s < 3600:
+        return f"{s // 60}분 전"
+    if s < 86400:
+        return f"{s // 3600}시간 전"
+    if s < 7 * 86400:
+        return f"{s // 86400}일 전"
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def reveal(path: str) -> str:
+    """탐색기에서 파일을 선택해 보여준다. "file" = 파일을 보여줌, "folder" = 파일이 없어 폴더만 엶, "" = 둘 다 없음."""
+    target = path if path and os.path.exists(path) else os.path.dirname(path or "")
+    if not target or not os.path.exists(target):
+        return ""
+    is_file = os.path.isfile(target)
+    try:
+        if sys.platform == "win32":
+            if is_file:
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
+            else:
+                os.startfile(target)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", target])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(target) if is_file else target])
+    except OSError:
+        return ""
+    return "file" if is_file else "folder"
 
 
 def fmt_eta(sec) -> str:
@@ -83,7 +124,7 @@ class ProgressDelegate(QStyledItemDelegate):
 
     COLORS = {
         "done": style.OK, "skipped": style.OK, "error": style.ERR, "paused": "#707070",
-        "verifying": style.WARN, "waiting": style.WARN,
+        "verifying": style.WARN, "waiting": style.WARN, "offline": style.WARN,
     }
 
     MOVING = ("downloading", "starting", "verifying")
@@ -304,6 +345,10 @@ LINE_ICONS = {
     "list": [("l", [(2.5, 4), (13.5, 4)]), ("l", [(2.5, 8), (13.5, 8)]), ("l", [(2.5, 12), (13.5, 12)])],
     "grid": [("r", x, y, 4.6, 4.6, 1.2) for x in (2.5, 8.9) for y in (2.5, 8.9)],
     "recent": [("l", [(4.5, 6.4), (8, 9.8), (11.5, 6.4)])],
+    "history": [("o", 8, 8, 5.8), ("l", [(5.3, 8.2), (7.2, 10.1), (10.8, 6.2)])],
+    "first": [("l", [(3.4, 3), (12.6, 3)]), ("l", [(8, 13.2), (8, 6.2)]), ("l", [(4.9, 9.2), (8, 6.1), (11.1, 9.2)])],
+    "gauge": [("l", [(2.6, 11.6), (2.4, 9.6), (3.2, 6.9), (5.2, 4.6), (8, 3.7), (10.8, 4.6), (12.8, 6.9),
+                     (13.6, 9.6), (13.4, 11.6)]), ("l", [(8, 10.4), (10.6, 6.9)])],
     "folder_line": [("l", [(2.2, 12.8), (2.2, 3.6), (6.2, 3.6), (7.8, 5.4), (13.8, 5.4), (13.8, 12.8), (2.2, 12.8)])],
 }
 

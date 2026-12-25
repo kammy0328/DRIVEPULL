@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 from .drive import DriveItem, DriveLink, probe_public_sizes, walk_with_paths
 from .engine import UNFINISHED
+from .log import log
 from .store import item_signature, load_json, same_file, save_json
 
 BLOCKED_RETRY = 6 * 3600     # 다운로드가 막힌 파일은 6시간마다만 다시 확인
@@ -154,9 +155,12 @@ class Watcher:
             w.total_new += len(new)
             w.last_error = ""
             if new:
+                log.info("감시 %s: 새 파일 %d개", w.name, len(new))
                 self.on_new(w, [it.name for it, _ in new])
             return len(new)
         except Exception as e:  # noqa: BLE001  연결 끊김 등: 다음 주기에 다시
+            if (str(e) or e.__class__.__name__) != w.last_error:
+                log.warning("감시 %s 확인 실패: %s", w.name, e)
             w.last_error = str(e) or e.__class__.__name__
             return 0
         finally:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import sys
 import threading
 
@@ -10,7 +11,9 @@ from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import updater
-from .config import APP_NAME, Settings, app_dir
+from .config import APP_NAME, APP_VERSION, Settings, app_dir
+from .log import log
+from .log import setup as log_setup
 from .service import Service
 from .single import SingleInstance
 from .ui.main_window import MainWindow
@@ -58,6 +61,20 @@ def selftest_player(path: str) -> int:
     return result[0]
 
 
+def selftest_taskbar() -> int:
+    """CI: 실제 Windows 창에서 작업 표시줄 진행률 호출이 되는지."""
+    from PySide6.QtWidgets import QWidget
+
+    from .ui.taskbar import Taskbar
+    app = QApplication(sys.argv)
+    w = QWidget()
+    w.show()
+    app.processEvents()
+    tb = Taskbar()
+    ok = tb.ok and tb.set(w, 0.5, "normal") and tb.set(w, 0.5, "paused") and tb.set(w, 0.0, "none")
+    return 0 if ok else 5
+
+
 def dark_title(win) -> None:
     """창 제목줄을 왼쪽 메뉴와 같은 색으로 (Windows 11, 이전 버전은 어두운 제목줄)."""
     if sys.platform != "win32":
@@ -85,6 +102,11 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("diap.drivepull")
         except Exception:  # noqa: BLE001
             pass
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest-taskbar":
+        return selftest_taskbar()
+    log_setup()
+    log.info("시작: Drivepull %s (%s, %s)", APP_VERSION, platform.platform(),
+             "설치판" if updater.is_installed() else "단일 실행 파일" if updater.is_frozen() else "소스")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
@@ -108,6 +130,7 @@ def main() -> int:
 
     settings = Settings.load()
     svc = Service(settings)
+    svc.manager.hold = True      # 저장된 로그인을 확인한 뒤에 받기 시작 (비공개 파일을 공개 링크 방식으로 받으려다 실패하지 않게)
     win = MainWindow(svc, settings)
     if settings.window_geometry:
         try:
@@ -120,11 +143,20 @@ def main() -> int:
 
     # 저장된 로그인 토큰은 백그라운드에서 확인 (오프라인이어도 창이 바로 뜨게)
     sig = _AuthLoaded()
-    sig.done.connect(win._update_account)
-    threading.Thread(target=lambda: (svc.auth.load(), sig.done.emit(), svc.watcher.start(),
-                                      svc.sweep_copies()), daemon=True).start()
+    sig.done.connect(win.auth_ready)
+
+    def boot():
+        try:
+            svc.auth.load()
+        finally:
+            sig.done.emit()
+        svc.watcher.start()
+        svc.sweep_copies()
+
+    threading.Thread(target=boot, daemon=True, name="boot").start()
     code = app.exec()
     svc.finish()
+    log.info("종료")
     single.release()
     if win.update_path:            # "업데이트하고 다시 시작"을 누른 경우
         updater.apply(win.update_path)

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import threading
 import time
 
@@ -14,10 +12,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFile
                                QMessageBox, QPushButton, QStackedWidget, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..config import APP_NAME, APP_VERSION, Settings
+from ..config import APP_VERSION, Settings
 from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
-from ..engine import STATUS_LABEL, UNFINISHED
+from ..engine import PARKED, STATUS_LABEL, UNFINISHED
+from ..log import log
 from ..service import Service
 from ..updater import Updater
 from . import style
@@ -26,11 +25,13 @@ from .logo import LogoMark
 from .motion import DropOverlay, TabLine, Toast
 from .grid import ThumbGrid, fmt_when, info_text, sort_value
 from .names import InfoDelegate, NameDelegate
+from .history_page import HistoryPage
 from .settings_dialog import SettingsDialog
+from .taskbar import Taskbar
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
-from .widgets import (PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate, Spinner, fmt_eta,
-                      fmt_size, fmt_speed, make_icon, natural_key)
+from .widgets import (PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate, Spinner,
+                      fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
@@ -39,6 +40,8 @@ SORT_KEYS = [("name", "이름"), ("size", "크기"), ("type", "종류"), ("modif
 SORT_COLS = {"name": 0, "info": 1, "size": 2, "type": 3, "modified": 4, "uploaded": 5}
 COL_KEYS = {v: k for k, v in SORT_COLS.items()}
 RUNNING = ("downloading", "starting", "verifying")
+OPEN = RUNNING + ("queued",) + PARKED        # 받고 있거나 곧 받을 상태
+LIMITS = (0, 10, 20, 50, 100)                # 속도 제한 바로 고르기 (초당 MB)
 
 
 class FileItem(QTreeWidgetItem):
@@ -107,7 +110,7 @@ class RowActions(QWidget):
         if status == self.status:
             return
         self.status = status
-        if status in RUNNING or status in ("queued", "waiting"):
+        if status in OPEN:
             self.toggle.setIcon(make_icon("pause"))
             self.toggle.setToolTip("일시정지")
         elif status in ("done", "skipped"):
@@ -165,9 +168,12 @@ class MainWindow(QMainWindow):
         self._id_to_items: dict[str, list[QTreeWidgetItem]] = {}
         self._dl_rows: dict[str, QTreeWidgetItem] = {}
         self._prev_text = ""
+        self._dl_reorder = False
+        self._expired_told = False
+        self.taskbar = Taskbar()
         self.loader = ThumbLoader(lambda: self.svc.auth.headers())
 
-        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.setWindowTitle("Drivepull")
         self.resize(1240, 800)
         self.setMinimumSize(1160, 640)
         self._build()
@@ -188,16 +194,43 @@ class MainWindow(QMainWindow):
         self._update_timer.start()
         QTimer.singleShot(3000, self._check_update)
         self._refresh_downloads()
-        resume = self.s.extra.pop("resume_after_update", None)
-        if resume is not None:
+        # 지난번에 받던 파일은 로그인 확인이 끝난 뒤(auth_ready) 이어받는다
+        self._updated = self.s.extra.pop("resume_after_update", None)
+        if self._updated is not None:
             self.s.save()
-            self.svc.manager.resume(resume)
+        if not self.svc.manager.hold:
+            QTimer.singleShot(0, self.auth_ready)
+
+    def auth_ready(self):
+        """저장된 로그인 확인이 끝남: 계정 표시를 갱신하고, 지난번에 받던 파일을 이어받는다."""
+        mgr = self.svc.manager
+        mgr.hold = False
+        self._update_account()
+        a = self.svc.auth
+        if a.expired and not self._expired_told:
+            self._expired_told = True
+            self._toast("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요.", error=True)
+        left = {t.uid: t for t in mgr.partial_tasks()}
+        again = [u for u in (self._updated if self._updated is not None else mgr.interrupted)
+                 if (t := mgr.get(u)) and t.status in ("paused", "error")]
+        if a.expired:      # 로그인이 필요한 파일일 수 있으니 자동으로 시작하지 않음
+            again = [u for u in again if mgr.get(u).source.get("mode") == "public"]
+        if self._updated is not None:
+            mgr.resume(again)
             QTimer.singleShot(600, lambda: self._toast(f"{APP_VERSION}로 업데이트했어요"))
-        elif self.svc.manager.partial_tasks():
-            if self.s.cleanup_on_exit:
+        elif again and self.s.resume_on_start:
+            mgr.resume(again)
+            log.info("지난번에 받던 파일 %d개 이어받기", len(again))
+            self._switch_page(1)
+            QTimer.singleShot(600, lambda: self._toast(f"지난번에 받던 파일 {len(again):,}개를 이어받아요"))
+        elif left:
+            if self.s.cleanup_on_exit and not self.s.resume_on_start:
                 QTimer.singleShot(400, self._ask_leftovers)
             else:
-                self._toast("이전에 받던 파일이 있어요. 다운로드 탭에서 이어받을 수 있어요.")
+                self._toast("이전에 받다 멈춘 파일이 있어요. 다운로드 탭에서 이어받을 수 있어요.")
+        self._updated = None
+        mgr.interrupted = []
+        self._refresh_downloads()
 
     # ================================================================ 레이아웃
     def _build(self):
@@ -219,12 +252,19 @@ class MainWindow(QMainWindow):
         self.watch_page = WatchPage(self.svc, self.s)
         self.watch_page.open_link.connect(self._open_watch_link)
         self.pages.addWidget(self.watch_page)
+        self.history_page = HistoryPage(self.svc, self.s)
+        self.history_page.toast.connect(self._toast)
+        self.pages.addWidget(self.history_page)
         v.addWidget(self.pages, 1)
         h.addWidget(body, 1)
         self.toast = Toast(body, bottom=104)
         self.drop = DropOverlay(root)
         self.setAcceptDrops(True)
         QShortcut(QKeySequence.Paste, self, self._paste_link)   # 입력칸 밖에서도 Ctrl+V 로 바로 불러오기
+        QShortcut(QKeySequence.Find, self, self._focus_search)
+        QShortcut(QKeySequence("Ctrl+L"), self, self._focus_link)
+        QShortcut(QKeySequence(Qt.Key_Escape), self.filter, self.filter.clear, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence.Delete, self.dl, self._delete_selected, context=Qt.WidgetShortcut)
         self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
     def _build_side(self) -> QWidget:
@@ -248,13 +288,14 @@ class MainWindow(QMainWindow):
         self.seg_files = NavButton("파일 선택", "files")
         self.seg_dl = NavButton("다운로드", "download")
         self.seg_watch = NavButton("링크 감시", "watch")
+        self.seg_hist = NavButton("받은 기록", "history")
         self.seg_group = QButtonGroup(self)
-        for i, b in enumerate((self.seg_files, self.seg_dl, self.seg_watch)):
+        for i, b in enumerate((self.seg_files, self.seg_dl, self.seg_watch, self.seg_hist)):
             b.setCheckable(True)
             self.seg_group.addButton(b, i)
             v.addWidget(b)
         self.seg_files.setChecked(True)
-        self.tab_line = TabLine(side, [self.seg_files, self.seg_dl, self.seg_watch])
+        self.tab_line = TabLine(side, [self.seg_files, self.seg_dl, self.seg_watch, self.seg_hist])
         self.seg_group.idClicked.connect(self._switch_page)
         v.addStretch(1)
 
@@ -305,10 +346,99 @@ class MainWindow(QMainWindow):
         self.link.returnPressed.connect(self._load)
         self.link.textEdited.connect(self._on_link_edited)
         row.addWidget(self.link, 1)
+        self.links_btn = QToolButton()
+        self.links_btn.setIcon(make_icon("recent"))
+        self.links_btn.setToolTip("최근에 연 링크")
+        self.links_btn.setFixedSize(30, 32)
+        self.links_btn.setCursor(Qt.PointingHandCursor)
+        self.links_btn.clicked.connect(self._open_recent_links)
+        self.links_btn.setVisible(bool(self._recent_links()))
+        row.addWidget(self.links_btn)
         self.load_btn = QPushButton("불러오기")
         self.load_btn.setCursor(Qt.PointingHandCursor)
         self.load_btn.clicked.connect(self._load)
         row.addWidget(self.load_btn)
+
+    # ---- 최근 링크
+    def _recent_links(self) -> list:
+        return [x for x in self.s.extra.get("recent_links", []) if isinstance(x, dict) and x.get("url")]
+
+    def _remember_link(self, root: DriveItem, links: list, n_files: int):
+        url = "  ".join(lk.url for lk in links)
+        if not url:
+            return
+        entry = {"name": root.name, "url": url, "n": n_files, "at": int(time.time())}
+        self.s.extra["recent_links"] = ([entry] + [x for x in self._recent_links() if x["url"] != url])[:10]
+        self.s.save()
+        self._fill_recent()
+
+    def _forget_link(self, url: str | None):
+        """url 이 None 이면 전부."""
+        self.s.extra["recent_links"] = [x for x in self._recent_links() if url is not None and x["url"] != url]
+        self.s.save()
+        self._fill_recent()
+
+    @staticmethod
+    def _link_note(x: dict) -> str:
+        return " · ".join(p for p in (f"파일 {x['n']:,}개" if x.get("n") else "", fmt_ago(x.get("at", 0))) if p)
+
+    def _open_recent_links(self):
+        m = QMenu(self)
+        m.setToolTipsVisible(True)
+        fm = m.fontMetrics()
+        for x in self._recent_links():
+            a = m.addAction(fm.elidedText(x["name"], Qt.ElideMiddle, 320).replace("&", "&&")
+                            + f"    {self._link_note(x)}", lambda u=x["url"]: self._put_links(u, load=True))
+            a.setToolTip(x["url"])
+        m.addSeparator()
+        m.addAction("최근 링크 모두 지우기", lambda: self._forget_link(None))
+        m.popup(self.links_btn.mapToGlobal(QPoint(self.links_btn.width() - m.sizeHint().width(),
+                                                  self.links_btn.height() + 8)))
+
+    def _fill_recent(self):
+        """시작 화면의 최근 링크 (5개까지)."""
+        items = self._recent_links()
+        self.links_btn.setVisible(bool(items))
+        lay = self.recent_box.layout()
+        while lay.count() > 1:
+            w = lay.takeAt(1).widget()
+            if w is not None:
+                w.deleteLater()
+        for x in items[:5]:
+            b = QPushButton()
+            b.setObjectName("recent")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(x["url"])
+            note = QLabel(self._link_note(x))
+            note.setObjectName("muted")
+            note.setAttribute(Qt.WA_TransparentForMouseEvents)
+            row = QHBoxLayout(b)
+            row.setContentsMargins(12, 0, 12, 0)
+            row.addStretch(1)
+            row.addWidget(note)
+            b.setText(b.fontMetrics().elidedText(x["name"], Qt.ElideMiddle, 390).replace("&", "&&"))
+            b.clicked.connect(lambda _=False, u=x["url"]: self._put_links(u, load=True))
+            b.setContextMenuPolicy(Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda pos, u=x["url"], w=b: self._recent_menu(w, pos, u))
+            lay.addWidget(b)
+        self.recent_box.setVisible(bool(items) and self._empty_kind in ("start", "failed"))
+
+    def _recent_menu(self, w: QWidget, pos, url: str):
+        m = QMenu(self)
+        m.addAction("목록에서 지우기", lambda: self._forget_link(url))
+        m.exec(w.mapToGlobal(pos))
+
+    def _focus_search(self):
+        i = self.pages.currentIndex()
+        box = self.history_page.search if i == 3 else self.filter if i == 0 and self.filter.isVisible() else None
+        if box is not None:
+            box.setFocus()
+            box.selectAll()
+
+    def _focus_link(self):
+        self._switch_page(0)
+        self.link.setFocus()
+        self.link.selectAll()
 
     def _place_link(self, hero: bool):
         slot = self.hero_slot if hero else self.top_slot
@@ -392,7 +522,7 @@ class MainWindow(QMainWindow):
             vl.addWidget(b)
         self.view_group.idClicked.connect(self._set_view)
         head.addWidget(vw)
-        b_watch = QPushButton("감시 등록")
+        b_watch = QPushButton(" 감시 등록")
         b_watch.setIcon(make_icon("watch", "#d8d8d8"))
         b_watch.setCursor(Qt.PointingHandCursor)
         b_watch.setToolTip("이 링크를 주기적으로 확인해서 새로 올라온 파일만 받기")
@@ -560,6 +690,17 @@ class MainWindow(QMainWindow):
         self.clip_btn.hide()
         v.addSpacing(10)
         v.addWidget(self.clip_btn, 0, Qt.AlignHCenter)
+        self.recent_box = QWidget()
+        self.recent_box.setFixedWidth(600)
+        rb = QVBoxLayout(self.recent_box)
+        rb.setContentsMargins(0, 14, 0, 0)
+        rb.setSpacing(2)
+        cap = QLabel("최근 링크")
+        cap.setObjectName("groupTitle")
+        cap.setContentsMargins(12, 0, 0, 4)
+        rb.addWidget(cap)
+        v.addWidget(self.recent_box, 0, Qt.AlignHCenter)
+        self._fill_recent()
         v.addStretch(5)
         return w
 
@@ -569,6 +710,7 @@ class MainWindow(QMainWindow):
             x.setVisible(on)
         self._empty_kind = "loading" if loading else "list" if on else "failed"
         self.clip_btn.hide()
+        self.recent_box.setVisible(not on and not loading and bool(self._recent_links()))
         self.empty_mark.set_active(loading)
         if on:
             i = self.view_group.checkedId()
@@ -599,17 +741,21 @@ class MainWindow(QMainWindow):
         names.addWidget(self.total_lbl)
         head.addLayout(names)
         head.addStretch(1)
-        self.dl_tools = []
-        for text, fn in (("완료 항목 지우기", self.svc.manager.clear_finished),
-                         ("모두 일시정지", self.svc.manager.pause_all),
-                         ("모두 재개", self.svc.manager.resume_all)):
-            b = QPushButton(text)
+        self.limit_btn = QPushButton()
+        self.limit_btn.setIcon(make_icon("gauge", "#d8d8d8"))
+        self.limit_btn.setCursor(Qt.PointingHandCursor)
+        self.limit_btn.setToolTip("전체 다운로드 속도 제한. 작업 중에 회선을 덜 쓰게 할 때")
+        self.limit_btn.clicked.connect(self._limit_menu)
+        self.clear_btn = QPushButton("완료 항목 지우기")
+        self.clear_btn.setObjectName("ghost")
+        self.clear_btn.clicked.connect(self.svc.manager.clear_finished)
+        self.all_toggle = QPushButton("모두 일시정지")
+        self.all_toggle.clicked.connect(self._toggle_all)
+        self.dl_tools = [self.clear_btn, self.all_toggle]
+        for b in (self.clear_btn, self.limit_btn, self.all_toggle):
             b.setCursor(Qt.PointingHandCursor)
-            if not self.dl_tools:
-                b.setObjectName("ghost")
-            b.clicked.connect(fn)
             head.addWidget(b)
-            self.dl_tools.append(b)
+        self._show_limit()
         v.addLayout(head)
         self.dl_total = Bar()
         v.addWidget(self.dl_total)
@@ -625,8 +771,8 @@ class MainWindow(QMainWindow):
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
-        self.dl_cols = Columns(self.dl, "downloads2", self.s,
-                               {0: 380, 1: 84, 2: 170, 3: 92, 4: 84, 5: 160, 6: 104},
+        self.dl_cols = Columns(self.dl, "downloads3", self.s,
+                               {0: 340, 1: 84, 2: 160, 3: 92, 4: 80, 5: 204, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)
@@ -642,6 +788,46 @@ class MainWindow(QMainWindow):
         self.empty_dl.setAlignment(Qt.AlignCenter)
         v.addWidget(self.empty_dl, 1)
         return w
+
+    # ---- 속도 제한, 모두 일시정지/재개
+    def _show_limit(self):
+        n = int(self.s.speed_limit_mb or 0)
+        self.limit_btn.setText(f" 제한 {n} MB/s" if n else " 속도 제한")
+        self.limit_btn.setProperty("on", bool(n))
+        self.limit_btn.style().unpolish(self.limit_btn)
+        self.limit_btn.style().polish(self.limit_btn)
+
+    def _set_limit(self, n: int):
+        self.s.speed_limit_mb = max(0, int(n))
+        self.s.save()
+        self._show_limit()
+        self._toast(f"전체 속도를 초당 {n}MB로 제한해요" if n else "속도 제한을 풀었어요")
+
+    def _limit_menu(self):
+        m = QMenu(self)
+        cur = int(self.s.speed_limit_mb or 0)
+        for n in sorted(set(LIMITS) | {cur}):
+            a = m.addAction(f"{n} MB/s" if n else "제한 없음", lambda v=n: self._set_limit(v))
+            a.setCheckable(True)
+            a.setChecked(n == cur)
+        m.addSeparator()
+        m.addAction("다른 값은 설정에서", self._open_settings)
+        m.setMinimumWidth(self.limit_btn.width())
+        m.popup(self.limit_btn.mapToGlobal(QPoint(0, self.limit_btn.height() + 6)))
+
+    def _toggle_all(self):
+        mgr = self.svc.manager
+        if any(t.status in OPEN for t in mgr.snapshot()):
+            mgr.pause_all()
+        else:
+            mgr.resume_all()
+        self._refresh_downloads()
+
+    def _delete_selected(self):
+        uids = [q.data(0, ITEM_ROLE) for q in self.dl.selectedItems()]
+        if uids and self._confirm_discard(uids, "삭제"):
+            self.svc.manager.remove(uids)
+            self._refresh_downloads()
 
     # ================================================================ 공통
     def _switch_page(self, i: int):
@@ -662,11 +848,15 @@ class MainWindow(QMainWindow):
         text = QApplication.clipboard().text()
         return text if "google.com" in text and parse_links(text) else ""
 
-    def _put_links(self, text: str):
+    def _put_links(self, text: str, load: bool = False):
         self.link.setText("")
         self._prev_text = ""
         self.link.setText(text)
-        self._on_link_edited(text)
+        if load:
+            self._prev_text = text
+            self._load()
+        else:
+            self._on_link_edited(text)
 
     def _paste_link(self):
         text = self._clip_links()
@@ -707,7 +897,10 @@ class MainWindow(QMainWindow):
     # ================================================================ 계정
     def _update_account(self):
         a = self.svc.auth
-        if a.logged_in:
+        if a.expired:
+            self.account_btn.setText("다시 로그인 필요")
+            self.account_btn.setToolTip("구글 로그인이 만료됐어요. 눌러서 다시 로그인하세요.")
+        elif a.logged_in:
             t = a.email or "로그인됨"
             self.account_btn.setText(self.account_btn.fontMetrics().elidedText(t, Qt.ElideRight, 118))
             self.account_btn.setToolTip(t)
@@ -717,7 +910,7 @@ class MainWindow(QMainWindow):
 
     def _account_clicked(self):
         a = self.svc.auth
-        if a.logged_in:
+        if a.logged_in and not a.expired:
             m = QMenu(self)
             info = m.addAction(f"{a.name or ''} {a.email}".strip())
             info.setEnabled(False)
@@ -763,11 +956,17 @@ class MainWindow(QMainWindow):
         self._update_account()
         if err:
             self._toast(f"로그인 실패: {err}", error=True)
-        else:
-            self._toast(f"{self.svc.auth.email} 계정으로 로그인했어요")
+            return
+        self._expired_told = False
+        mgr = self.svc.manager
+        again = [t.uid for t in mgr.snapshot() if t.status == "error" and "로그인" in t.error]
+        mgr.resume(again)       # 로그인이 풀려서 멈췄던 파일은 바로 이어받기
+        self._toast(f"{self.svc.auth.email} 계정으로 로그인했어요"
+                    + (f". 멈췄던 파일 {len(again)}개를 이어받아요" if again else ""))
 
     def _open_settings(self):
         if SettingsDialog(self.s, self).exec():
+            self._show_limit()
             self._toast("설정을 저장했어요. 새 다운로드부터 적용돼요.")
 
     # ================================================================ 목록 불러오기
@@ -856,6 +1055,7 @@ class MainWindow(QMainWindow):
             self.root_lbl.setText("")
             self.count_lbl.setText("")
             self._show_list(False, "목록을 불러오지 못했어요", err)
+            log.warning("목록 실패: %s", err)
             return
         if err:
             self._toast(f"일부 링크를 불러오지 못했어요: {err}", error=True)
@@ -880,6 +1080,8 @@ class MainWindow(QMainWindow):
         self.root_lbl.setText(root.name)
         self._show_list(True)
         self._n_files = len(files)
+        self._remember_link(root, links, len(files))
+        log.info("목록: %s (파일 %d개, %s)", root.name, len(files), "로그인" if root.mode == "api" else "공개 링크")
         self._recalc_folder_sizes()
         self._apply_sort()
         self.grid.set_root(top)
@@ -1401,7 +1603,7 @@ class MainWindow(QMainWindow):
             self._toast("받아둔 업데이트 파일에 문제가 있어서 다시 받을게요", error=True)
             return
         self.s.extra["resume_after_update"] = [t.uid for t in self.svc.manager.snapshot()
-                                               if t.status in RUNNING + ("queued", "waiting")]
+                                               if t.status in OPEN]
         self.update_path = str(u.path)
         self._quitting = True
         self.close()
@@ -1411,6 +1613,14 @@ class MainWindow(QMainWindow):
         tasks = self.svc.manager.snapshot()
         self._track_batch(tasks)
         self._sync_received()
+        if self.svc.auth.expired and not self._expired_told:
+            self._expired_told = True
+            self._update_account()
+            self._toast("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요.", error=True)
+        if self._dl_reorder:        # 먼저 받기로 순서가 바뀜: 줄을 새 순서로 다시 만든다
+            self._dl_reorder = False
+            self.dl.clear()
+            self._dl_rows.clear()
         uids = {t.uid for t in tasks}
         for uid in list(self._dl_rows):
             if uid not in uids:
@@ -1441,7 +1651,7 @@ class MainWindow(QMainWindow):
             q.setData(1, SORT_ROLE, t.size or 0)
             q.setData(2, SORT_ROLE, round(prog, 3))
             q.setData(3, SORT_ROLE, round(t.speed / 1e5))
-            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "waiting", "queued", "paused",
+            q.setData(5, SORT_ROLE, ["downloading", "starting", "verifying", "offline", "waiting", "queued", "paused",
                                      "error", "canceled", "done", "skipped"].index(t.status)
                       if t.status in STATUS_LABEL else 99)
             w = self.dl.itemWidget(q, 6)
@@ -1461,17 +1671,29 @@ class MainWindow(QMainWindow):
             elif t.status == "waiting":
                 left = max(0, int((t.retry_at - time.time()) // 60) + 1)
                 label = f"구글 제한 · {left}분 후 재시도"
+            elif t.status == "offline":
+                left = max(0, int(t.retry_at - time.time()))
+                label = f"연결 끊김 · {left}초 후 재시도" if left < 90 else f"연결 끊김 · {left // 60 + 1}분 후 재시도"
+            elif t.status == "done":
+                label = "완료 · 검증됨" if t.verified else "완료 · 검증 안 됨"
             q.setText(5, label)
             color = {"done": style.OK, "skipped": style.OK, "error": style.ERR, "waiting": style.WARN,
-                     "canceled": style.MUTED,
+                     "offline": style.WARN, "canceled": style.MUTED,
                      "paused": style.MUTED, "queued": style.MUTED}.get(t.status, style.TEXT)
             q.setForeground(5, QColor(color))
             tip = t.dest + (f"\n{t.error}" if t.error else "") + (f"\n{t.note}" if t.note else "")
+            if t.status == "done":
+                tip += "\n" + ("드라이브의 검사값(MD5)과 같은 걸 확인했어요." if t.verified
+                               else "크기만 확인했어요. 구글이 로그인 없는 공개 링크에는 검사값을 주지 않아요.\n"
+                                    "구글 로그인 후 받으면 손상 검사까지 해요." if not t.md5
+                               else "설정에서 손상 검사가 꺼져 있어요.")
+            elif t.status == "offline":
+                tip += "\n인터넷이 다시 연결되면 받은 곳부터 자동으로 이어받아요."
             q.setToolTip(0, tip)
             q.setToolTip(5, tip)
             if running:
                 active += 1
-            elif t.status in ("queued", "waiting"):
+            elif t.status in ("queued",) + PARKED:
                 queued += 1
             elif t.status in ("done", "skipped"):
                 done += 1
@@ -1481,7 +1703,7 @@ class MainWindow(QMainWindow):
         self.dl_bar.wake()
         self.mark.set_active(active > 0)
         parts = []
-        open_ = [t for t in tasks if t.status in RUNNING + ("queued", "waiting")]
+        open_ = [t for t in tasks if t.status in OPEN]
         if len(open_) > 1 and all(t.size for t in open_):
             left = sum(max(0, t.size - t.done_bytes) for t in open_)
             parts.append(f"남은 용량 {fmt_size(left)}")
@@ -1503,19 +1725,40 @@ class MainWindow(QMainWindow):
         frac = got / size if size else 0.0
         self.dl_total.setVisible(bool(tasks))
         self.dl_total.set_value(frac)
-        self.side_stat.setVisible(active > 0)
+        parked = next((t.status for t in tasks if t.status in PARKED), "")
+        self.side_stat.setVisible(active > 0 or bool(parked))
         self.side_bar.set_value(frac)
-        self.side_lbl.setText(f"{frac * 100:.0f}%" + (f" · {fmt_speed(spd)}" if spd > 1 else ""))
+        self.side_lbl.setText(f"{frac * 100:.0f}%" + (f" · {fmt_speed(spd)}" if spd > 1 else "") if active
+                              else "연결 끊김 · 자동 재시도" if parked == "offline" else "구글 제한 · 대기 중")
         for b in self.dl_tools:
             b.setVisible(bool(tasks))
+        self.clear_btn.setVisible(any(t.status in ("done", "skipped", "canceled") for t in tasks))
+        self.all_toggle.setText("모두 일시정지" if n_open else "모두 재개")
+        self.all_toggle.setVisible(bool(n_open) or any(t.status in ("paused", "error") for t in tasks))
         self.empty_dl.setVisible(not tasks)
         self.dl.setVisible(bool(tasks))
+        # 창 제목과 작업 표시줄 아이콘에도 진행률
+        self.setWindowTitle(f"{frac * 100:.0f}% · Drivepull" if active else "Drivepull")
+        if active:
+            self.taskbar.set(self, frac, "normal")
+        elif any(t.status == "error" for t in tasks):
+            self.taskbar.set(self, max(frac, 0.02), "error")
+        elif n_open or any(t.status == "paused" for t in tasks):
+            self.taskbar.set(self, max(frac, 0.02), "paused")
+        else:
+            self.taskbar.set(self, 0.0, "none")
+        if self.pages.currentIndex() == 3:
+            self.history_page.refresh()
 
     def _dl_menu(self, pos):
         uids = [q.data(0, ITEM_ROLE) for q in self.dl.selectedItems()]
         if not uids:
             return
         m = QMenu(self)
+        mine = [t for u in uids if (t := self.svc.manager.get(u))]
+        a_first = m.addAction(make_icon("first", "#d8d8d8"), "먼저 받기")
+        a_first.setEnabled(any(t.status in UNFINISHED and t.status not in RUNNING for t in mine))
+        m.addSeparator()
         a_pause = m.addAction("일시정지")
         a_resume = m.addAction("재개 / 다시 시도")
         a_cancel = m.addAction("취소 (받던 임시 파일 삭제)")
@@ -1524,7 +1767,12 @@ class MainWindow(QMainWindow):
         a_rm = m.addAction("목록에서 삭제")
         act = m.exec(self.dl.viewport().mapToGlobal(pos))
         mgr = self.svc.manager
-        if act == a_pause:
+        if act == a_first:
+            mgr.prioritize(uids)
+            self._dl_reorder = True
+            self.dl.header().setSortIndicator(-1, Qt.AscendingOrder)     # 받는 순서대로 보이게
+            self._toast("먼저 받을게요. 동시에 받는 수가 찼어도 바로 시작해요.")
+        elif act == a_pause:
             mgr.pause(uids)
         elif act == a_resume:
             mgr.resume(uids)
@@ -1574,7 +1822,7 @@ class MainWindow(QMainWindow):
 
     def _track_batch(self, tasks):
         """받기가 하나라도 진행 중이면 절전 방지, 모두 끝나면 해제하고 완료 알림."""
-        busy = [t for t in tasks if t.status in RUNNING or t.status in ("queued", "waiting")]
+        busy = [t for t in tasks if t.status in OPEN]
         for t in busy:
             self._batch.add(t.uid)
         if busy and not self._batch_active:
@@ -1607,6 +1855,8 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QApplication
         QApplication.alert(self, 0)   # 작업 표시줄 아이콘 깜빡임
         self._last_notice = (title, msg)
+        self._toast(f"{title} · {msg.splitlines()[0]}", error=bool(errs))
+        log.info("%s: %s", title, msg.replace("\n", " / "))
 
     def _row_action(self, action: str, uid: str):
         mgr = self.svc.manager
@@ -1614,7 +1864,7 @@ class MainWindow(QMainWindow):
         if not t:
             return
         if action == "toggle":
-            if t.status in RUNNING or t.status in ("queued", "waiting"):
+            if t.status in OPEN:
                 mgr.pause([uid])
             elif t.status in ("done", "skipped"):
                 self._open_folder([uid])
@@ -1664,18 +1914,8 @@ class MainWindow(QMainWindow):
         t = self.svc.manager.get(uids[0]) if uids else None
         if not t:
             return
-        path = t.dest if os.path.exists(t.dest) else os.path.dirname(t.dest)
-        if not os.path.exists(path):
-            return
-        if sys.platform == "win32":
-            if os.path.isfile(path):
-                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-            else:
-                os.startfile(path)  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", path])
-        else:
-            subprocess.Popen(["xdg-open", os.path.dirname(path) if os.path.isfile(path) else path])
+        if not reveal(t.dest):
+            self._toast("저장 폴더를 찾을 수 없어요", error=True)
 
     # ================================================================ 종료
     def closeEvent(self, e):
@@ -1701,10 +1941,11 @@ class MainWindow(QMainWindow):
             box.setWindowTitle("종료")
             box.setText(f"다 받지 못한 파일이 {len(unfinished)}개 있어요 (받은 양 {fmt_size(got)}).\n"
                         "종료하면서 임시 파일을 삭제할까요?")
-            b_del = box.addButton("삭제하고 종료", QMessageBox.DestructiveRole)
             b_keep = box.addButton("남겨두고 종료 (다음에 이어받기)", QMessageBox.AcceptRole)
-            box.addButton("취소", QMessageBox.RejectRole)
-            box.setDefaultButton(b_del)
+            b_del = box.addButton("삭제하고 종료", QMessageBox.DestructiveRole)
+            b_cancel = box.addButton("취소", QMessageBox.RejectRole)
+            box.setDefaultButton(b_keep)       # Enter 를 눌러도 받은 부분이 지워지지 않게
+            box.setEscapeButton(b_cancel)
             box.exec()
             if box.clickedButton() not in (b_del, b_keep):
                 e.ignore()

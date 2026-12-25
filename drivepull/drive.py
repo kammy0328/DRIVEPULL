@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import requests
 
 from . import media
+from .auth import LoginExpired
 from .engine import DownloadError, ProbeResult, QuotaExceeded, TransientError, make_session
 
 API = "https://www.googleapis.com/drive/v3"
@@ -48,6 +49,14 @@ class DriveLink:
     kind: str          # "folder" | "file" | "unknown"
     id: str
     resource_key: str = ""
+
+
+    @property
+    def url(self) -> str:
+        if self.kind == "unknown":
+            return self.id
+        u = f"https://drive.google.com/{'drive/folders' if self.kind == 'folder' else 'file/d'}/{self.id}"
+        return u + (f"?resourcekey={self.resource_key}" if self.resource_key else "")
 
 
 _ID = r"[A-Za-z0-9_-]{10,}"
@@ -234,7 +243,14 @@ class DriveAPI:
     def _headers(self, rk_pairs: dict[str, str] | None = None) -> dict:
         h = {}
         if self.auth is not None and self.auth.logged_in:
-            h.update(self.auth.headers())
+            try:
+                h.update(self.auth.headers())
+            except LoginExpired:
+                raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
+            except Exception as e:  # noqa: BLE001
+                if type(e).__name__ == "TransportError":      # 토큰을 새로 받으려는데 인터넷이 없음
+                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})")
+                raise
         if rk_pairs:
             h["X-Goog-Drive-Resource-Keys"] = ",".join(f"{k}/{v}" for k, v in rk_pairs.items() if v)
         return h
@@ -266,7 +282,14 @@ class DriveAPI:
             err = _api_error(r)
             r.close()
             if isinstance(err, _Unauthorized) and self.auth is not None and self.auth.logged_in and attempt < 2:
-                self.auth.force_refresh()
+                try:
+                    self.auth.force_refresh()
+                except LoginExpired:
+                    raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
+                except Exception as e:  # noqa: BLE001
+                    if type(e).__name__ != "TransportError":
+                        raise
+                    raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})")
                 continue
             if isinstance(err, TransientError) and stream:
                 raise err   # 다운로드 요청은 엔진이 재시도하면서 연결 수도 조절한다

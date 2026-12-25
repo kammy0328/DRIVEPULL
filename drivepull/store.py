@@ -81,6 +81,10 @@ class History:
         with self.lock:
             return self.data.get(fid)
 
+    def items(self) -> list[tuple[str, dict]]:
+        with self.lock:
+            return [(k, v) for k, v in self.data.items() if isinstance(v, dict)]
+
     def forget(self, fids) -> None:
         with self.lock:
             for f in fids:

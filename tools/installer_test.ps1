@@ -42,8 +42,11 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Need ((Run $exe @("--selftest-player","tests\data\prores4444_moov_end.mov")) -eq 0) "installed exe plays ProRes"
 Remove-Item Env:QT_QPA_PLATFORM
 
+Need ((Run $exe @("--selftest-taskbar")) -eq 0) "taskbar progress works"
 $a = Start-Process $exe -PassThru; Start-Sleep 10
 Need (-not $a.HasExited) "app starts"
+$logFile = "$env:APPDATA\DRIVEPULL\drivepull.log"
+Need ((Test-Path $logFile) -and ((Get-Content $logFile -Raw -Encoding UTF8) -match "Drivepull \d+\.\d+")) "log file written"
 $b = Start-Process $exe -PassThru
 Need ($b.WaitForExit(20000)) "second instance exits"
 Need (-not $a.HasExited) "first instance keeps running"

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.12.0"
 
 
 def app_dir() -> Path:
@@ -26,7 +26,8 @@ def app_dir() -> Path:
 
 SETTINGS_PATH = app_dir() / "settings.json"
 QUEUE_PATH = app_dir() / "queue.json"
-TOKEN_PATH = app_dir() / "token.json"
+TOKEN_PATH = app_dir() / "token.bin"            # 로그인 정보 (Windows 계정으로 암호화)
+LEGACY_TOKEN_PATH = app_dir() / "token.json"    # 0.11 까지 쓰던 평문 파일: 읽은 뒤 암호화하고 지움
 CLIENT_SECRET_PATH = app_dir() / "client_secret.json"
 HISTORY_PATH = app_dir() / "history.json"
 COPIES_PATH = app_dir() / "drive_copies.json"
@@ -48,6 +49,8 @@ class Settings:
     check_updates: bool = True       # 새 버전 자동 확인·미리 받기
     watch_minutes: int = 10          # 링크 감시 확인 간격(분)
     watch_in_tray: bool = False      # 감시 중이면 창을 닫아도 트레이에서 계속
+    resume_on_start: bool = True     # 앱을 켜면 받던 파일을 이어받기
+    speed_limit_mb: int = 0          # 전체 속도 제한 (초당 MB, 0 = 제한 없음)
     sort_key: str = "name"           # name | size | type | modified
     sort_desc: bool = False
     api_key: str = ""
@@ -76,6 +79,10 @@ class Settings:
             s.last_save_dir = str(Path.home() / "Downloads")
         s.connections_per_file = max(1, min(32, int(s.connections_per_file)))
         s.concurrent_files = max(1, min(10, int(s.concurrent_files)))
+        try:
+            s.speed_limit_mb = max(0, min(2000, int(s.speed_limit_mb)))
+        except (TypeError, ValueError):
+            s.speed_limit_mb = 0
         return s
 
     def save(self) -> None:
