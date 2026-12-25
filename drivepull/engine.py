@@ -294,6 +294,7 @@ STATUS_LABEL = {
     "downloading": "다운로드 중",
     "paused": "일시정지",
     "verifying": "검증 중",
+    "moving": "저장 위치로 옮기는 중",
     "done": "완료",
     "skipped": "이미 있음",
     "error": "오류",
@@ -301,7 +302,8 @@ STATUS_LABEL = {
     "offline": "연결 끊김",
     "canceled": "취소됨",
 }
-UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "error", "waiting", "offline")
+UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "moving", "error", "waiting", "offline")
+AFTER = ("verifying", "moving")       # 다 받은 뒤의 마무리: 다운로드 칸을 차지하지 않음
 PARKED = ("waiting", "offline")      # 정해진 시각에 자동으로 다시 시도하는 상태
 LIMIT_WAITS = (10, 30, 60, 120)   # 구글 제한 시 재시도 대기(분)
 
@@ -323,14 +325,16 @@ class Task:
     net_hits: int = 0         # 연결 끊김으로 연달아 멈춘 횟수
     net_mark: int = 0         # 그때 받아둔 양 (그 뒤로 더 받았으면 횟수를 처음부터)
     verified: bool = False    # 다 받은 뒤 드라이브의 MD5 와 맞는지 확인함
+    stage: str = ""           # 값이 있으면 이 폴더(내 PC)에 먼저 받고 다 받은 뒤 dest 로 옮김 (NAS 저장용)
     # 런타임 전용
     speed: float = 0.0
     connections: int = 0
     verify_bytes: int = 0
     was_active: bool = False  # 지난번 앱이 꺼질 때 받는 중이었음 (다시 켜면 이어받기)
+    disk_wait: float = 0.0    # 최근 몇 초 동안 연결들이 저장을 기다린 시간의 비율 (높으면 저장 위치가 병목)
 
     PERSIST = ("name", "dest", "source", "size", "md5", "uid", "status",
-               "done_bytes", "error", "note", "retry_at", "limit_hits", "net_hits", "net_mark", "verified")
+               "done_bytes", "error", "note", "retry_at", "limit_hits", "net_hits", "net_mark", "verified", "stage")
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.PERSIST}
@@ -338,18 +342,20 @@ class Task:
     @classmethod
     def from_dict(cls, d: dict) -> "Task":
         t = cls(**{k: d[k] for k in cls.PERSIST if k in d})
-        if t.status in ("downloading", "starting", "verifying", "queued", "offline"):
+        if t.status in ("downloading", "starting", "queued", "offline") + AFTER:
             t.status = "paused"
             t.was_active = True
         return t
 
     @property
     def part_path(self) -> str:
+        if self.stage:
+            return os.path.join(self.stage, self.uid + PART_SUFFIX)
         return self.dest + PART_SUFFIX
 
     @property
     def state_path(self) -> str:
-        return self.dest + PART_SUFFIX + ".json"
+        return self.part_path + ".json"
 
 
 # ---------------------------------------------------------------- segmented download
@@ -375,7 +381,7 @@ class SegmentedDownload:
         self.source = source
         self.connections = max(1, min(connections, getattr(source, "max_connections", connections)))
         self.min_split = getattr(source, "min_split", MIN_SPLIT)
-        self.hdd = disk_is_hdd(task.dest) is True
+        self.hdd = disk_is_hdd(task.part_path if task.stage else task.dest) is True
         if self.hdd and self.connections > HDD_MAX_CONNS:
             # HDD에 여러 위치를 동시에 쓰면 헤드가 왔다 갔다 해서 오히려 느려짐
             self.connections = HDD_MAX_CONNS
@@ -402,6 +408,9 @@ class SegmentedDownload:
         self.segs: list[_Seg] = []
         self.size: Optional[int] = None
         self.counter = 0            # 이번 세션에서 받은 바이트 (속도 계산용)
+        self.moved = 0              # 임시 폴더에서 저장 위치로 옮긴 바이트
+        self.net_time = 0.0         # 연결들이 데이터를 기다린 시간 합
+        self.disk_time = 0.0        # 연결들이 저장을 기다린 시간 합
         self.fatal: Optional[BaseException] = None
         self.active_workers = 0
         self._single_done = 0
@@ -519,7 +528,9 @@ class SegmentedDownload:
                         if total is not None and self.size is not None and total != self.size:
                             self._clear_state()
                             raise DownloadError("원본 파일 크기가 바뀌었습니다. 다시 시도하면 처음부터 받습니다")
+                        mark = time.perf_counter()
                         for chunk in resp.iter_content(CHUNK):
+                            got = time.perf_counter()
                             if self._halted():
                                 break
                             if self._should_retire():
@@ -535,12 +546,16 @@ class SegmentedDownload:
                             data = chunk[:allowed]
                             fh.seek(pos)
                             fh.write(data)
+                            wrote = time.perf_counter()
                             with self.lock:
                                 seg.pos = min(seg.pos + len(data), seg.end + 1) if seg.pos == pos else seg.pos
                                 self.counter += len(data)
+                                self.net_time += got - mark
+                                self.disk_time += wrote - got
                             attempt = 0
                             if self.limiter is not None:
                                 self.limiter.take(len(data), self.stop)
+                            mark = time.perf_counter()
                     finally:
                         resp.close()
                 except DownloadError as e:
@@ -644,6 +659,15 @@ class SegmentedDownload:
         """완료하면 True, 일시정지로 멈추면 False, 실패하면 예외."""
         t = self.task
         os.makedirs(fs_path(os.path.dirname(t.dest) or "."), exist_ok=True)
+        if t.stage:
+            try:
+                os.makedirs(fs_path(t.stage), exist_ok=True)
+            except OSError as e:
+                if os.path.exists(fs_path(t.part_path)):
+                    raise DownloadError(f"임시 폴더를 쓸 수 없습니다: {e}")
+                t.stage = ""
+                t.note = "임시 폴더를 쓸 수 없어 저장 위치에 바로 받음"
+                log.warning("임시 폴더를 쓸 수 없음 (%s): %s", e, t.name)
 
         first = None
         size = t.size
@@ -831,35 +855,93 @@ class SegmentedDownload:
 
     def _finish(self) -> bool:
         t = self.task
-        if t.md5 and t.source.get("verify", True):
-            self.status_cb("verifying")
-            self.manager_wake()
-            vstop = self.stop
-            t.verify_bytes = 0
-            got = md5_file(t.part_path, progress=lambda n: setattr(t, "verify_bytes", n), stop=vstop)
-            if got is None:
+        check = bool(t.md5 and t.source.get("verify", True))
+        if t.stage:
+            # 임시 폴더에 다 받음: 저장 위치로 옮기면서 검사값도 같이 계산 (파일을 한 번만 읽음)
+            dest = unique_path(t.dest)
+            if not self._move(dest, check):
                 return False
-            if got.lower() != t.md5.lower():
-                for p in (t.part_path,):
-                    try:
-                        os.remove(fs_path(p))
-                    except OSError:
-                        pass
-                self._clear_state()
-                raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
-            t.verified = True
-        if sys.platform == "win32":
-            try:
-                with open(fs_path(t.part_path), "r+b") as f:
-                    _set_sparse(f, False)
-            except OSError:
-                pass
-        dest = unique_path(t.dest)
-        os.replace(fs_path(t.part_path), fs_path(dest))
+        else:
+            if check:
+                self.status_cb("verifying")
+                self.manager_wake()
+                t.verify_bytes = 0
+                got = md5_file(t.part_path, progress=lambda n: setattr(t, "verify_bytes", n), stop=self.stop)
+                if got is None:
+                    return False
+                if got.lower() != t.md5.lower():
+                    self._drop_part()
+                    raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
+                t.verified = True
+            if sys.platform == "win32":
+                try:
+                    with open(fs_path(t.part_path), "r+b") as f:
+                        _set_sparse(f, False)
+                except OSError:
+                    pass
+            dest = unique_path(t.dest)
+            os.replace(fs_path(t.part_path), fs_path(dest))
         if dest != t.dest:
             t.note = f"같은 이름이 있어 {os.path.basename(dest)} 로 저장"
             t.dest = dest
         self._clear_state()
+        return True
+
+    def _drop_part(self) -> None:
+        try:
+            os.remove(fs_path(self.task.part_path))
+        except OSError:
+            pass
+        self._clear_state()
+
+    def _move(self, dest: str, check: bool) -> bool:
+        """임시 폴더의 파일을 저장 위치로 옮긴다. 멈추면 False (임시 폴더의 파일은 그대로라 다시 하면 옮기기만 다시 함)."""
+        t = self.task
+        self.status_cb("moving")
+        self.manager_wake()
+        tmp = dest + PART_SUFFIX
+        h = hashlib.md5() if check else None
+        t.verify_bytes = 0
+        stopped = False
+
+        def drop_tmp() -> None:
+            try:
+                os.remove(fs_path(tmp))
+            except OSError:
+                pass
+
+        try:
+            with open(fs_path(t.part_path), "rb") as src, open(fs_path(tmp), "wb") as out:
+                while True:
+                    if self.stop.is_set():
+                        stopped = True
+                        break
+                    b = src.read(8 << 20)
+                    if not b:
+                        break
+                    if h is not None:
+                        h.update(b)
+                    out.write(b)
+                    t.verify_bytes += len(b)
+                    self.moved += len(b)
+            if stopped:
+                drop_tmp()
+                return False
+            if os.path.getsize(fs_path(tmp)) != os.path.getsize(fs_path(t.part_path)):
+                raise OSError("옮긴 파일의 크기가 다름")
+            if h is not None and h.hexdigest().lower() != t.md5.lower():
+                drop_tmp()
+                self._drop_part()
+                raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
+            os.replace(fs_path(tmp), fs_path(dest))
+        except OSError as e:
+            drop_tmp()
+            raise DownloadError(f"저장 위치로 옮기지 못했습니다. 받은 파일은 임시 폴더에 있어서 다시 시도하면 옮기기만 해요 ({e})")
+        t.verified = h is not None
+        try:
+            os.remove(fs_path(t.part_path))
+        except OSError:
+            pass
         return True
 
 
@@ -1017,7 +1099,16 @@ class DownloadManager:
         from .disk import human, shortage
         with self.lock:
             others = [x for u in self._running if u != t.uid and (x := self.get(u))]
-        for where, need, free in shortage([t], others):
+        short = shortage([t], others)
+        if short and t.stage and not os.path.exists(fs_path(t.part_path)):
+            # 임시 폴더 쪽이 모자랄 수 있음: 저장 위치에 바로 받는 걸로 바꿔서 다시 확인
+            direct = Task(name=t.name, dest=t.dest, source=t.source, size=t.size)
+            if not shortage([direct], others):
+                t.stage = ""
+                t.note = "임시 폴더 공간이 모자라 저장 위치에 바로 받음"
+                log.warning("임시 폴더 공간 부족, 바로 받음: %s", t.name)
+                return
+        for where, need, free in short:
             raise DownloadError(f"디스크 공간 부족 ({where} 필요 {human(need)}, 남음 {human(free)})")
 
     def clear_finished(self) -> None:
@@ -1028,7 +1119,7 @@ class DownloadManager:
     def pause_all(self) -> None:
         with self.lock:
             self.pause([t.uid for t in self.tasks
-                        if t.status in ("queued", "downloading", "starting", "verifying") + PARKED])
+                        if t.status in ("queued", "downloading", "starting") + AFTER + PARKED])
 
     def resume_all(self) -> None:
         with self.lock:
@@ -1119,7 +1210,7 @@ class DownloadManager:
 
                 def busy() -> int:
                     # MD5 검증 중인 파일은 다운로드 칸을 차지하지 않음 → 검증하는 동안 다음 파일 시작
-                    return sum(1 for u in self._running if (x := self.get(u)) and x.status != "verifying")
+                    return sum(1 for u in self._running if (x := self.get(u)) and x.status not in AFTER)
                 if busy() < limit:
                     for t in self.tasks:
                         if busy() >= limit:
@@ -1133,9 +1224,14 @@ class DownloadManager:
                         dl: SegmentedDownload | None = holder[0] if holder else None
                         if not t or dl is None:
                             continue
-                        c = dl.counter
+                        c = dl.counter + dl.moved
                         prev = holder[1]
                         holder[1] = c
+                        net, disk = dl.net_time, dl.disk_time
+                        dn, dd = net - holder[2], disk - holder[3]
+                        holder[2], holder[3] = net, disk
+                        if dn + dd > 0.05:
+                            t.disk_wait = t.disk_wait * 0.7 + (dd / (dn + dd)) * 0.3
                         inst = (c - prev) / dt
                         t.speed = inst if t.speed == 0 else t.speed * 0.6 + inst * 0.4
                         t.done_bytes = dl.done_bytes()
@@ -1147,7 +1243,7 @@ class DownloadManager:
 
     def _start(self, t: Task) -> None:
         stop = threading.Event()
-        holder: list = [None, 0]
+        holder: list = [None, 0, 0.0, 0.0]     # 다운로드, 지난번 받은 양, 지난번 네트워크·저장 대기 시간
         t.status = "starting"
         t.error = ""
         t.verified = False
@@ -1176,7 +1272,7 @@ class DownloadManager:
                 dl.manager_wake = self._wake.set
                 dl.space_check = self._space_check
                 holder[0] = dl
-                holder[1] = 0
+                holder[1], holder[2], holder[3] = 0, 0.0, 0.0
                 try:
                     result = dl.run()
                     break
@@ -1212,6 +1308,7 @@ class DownloadManager:
                 self._running.pop(t.uid, None)
                 t.speed = 0.0
                 t.connections = 0
+                t.disk_wait = 0.0
                 if want == "remove":
                     if not result:
                         self._delete_partial(t)
@@ -1255,10 +1352,12 @@ class DownloadManager:
                     if t.size is not None:
                         t.done_bytes = t.size
                     got = max(0, (t.size or 0) - got0)
-                    log.info("%s: %s (%s, %.0f초, 평균 %s/s, 연결 %s개%s)",
+                    waited = dl.net_time + dl.disk_time
+                    log.info("%s: %s (%s, %.0f초, 평균 %s/s, 연결 %s개, 저장 대기 %.0f%%%s%s)",
                              "이미 있음" if t.status == "skipped" else "완료", t.name, human_size(t.size), took,
                              human_size(got / took), getattr(dl, "best_target", "?"),
-                             ", 검증됨" if t.verified else ", 검증 안 됨")
+                             100 * dl.disk_time / waited if waited else 0,
+                             ", 임시 폴더 거침" if dl.moved else "", ", 검증됨" if t.verified else ", 검증 안 됨")
                 else:
                     t.status = "paused"
                 self._dirty = True

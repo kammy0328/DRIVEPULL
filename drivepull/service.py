@@ -10,7 +10,7 @@ from typing import Iterable
 
 from .auth import GoogleAuth
 from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
-from .disk import shortage
+from .disk import is_network_path, shortage
 from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, list_link
 from .engine import UNFINISHED, DownloadError, DownloadManager, Task
 from .log import log
@@ -162,8 +162,16 @@ class Service:
                 src["mod"] = it.modified
             if self.history.state(it) == "changed":
                 src["force"] = True           # 크기가 같아도 내용이 바뀐 파일은 건너뛰지 않음
-            tasks.append(Task(name=it.name, dest=os.path.normpath(dest), size=it.size, md5=it.md5, source=src))
+            tasks.append(Task(name=it.name, dest=os.path.normpath(dest), size=it.size, md5=it.md5, source=src,
+                              stage=self.stage_for(dest)))
         return tasks
+
+    def stage_for(self, dest: str) -> str:
+        """NAS 에 저장하는 파일을 먼저 받아 둘 내 PC 폴더. 설정이 꺼져 있거나 NAS 가 아니면 ""."""
+        s = self.settings
+        if not (s.stage_network and s.stage_dir) or not is_network_path(dest) or is_network_path(s.stage_dir):
+            return ""
+        return os.path.normpath(s.stage_dir)
 
     def shortage(self, tasks: list[Task]):
         pending = [t for t in self.manager.snapshot() if t.status in UNFINISHED]

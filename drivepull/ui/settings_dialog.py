@@ -8,8 +8,9 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QFormLayout, QHB
 
 from ..auth import import_client_secret, load_client_config
 from ..config import APP_VERSION, Settings
+from ..disk import is_network_path
 from ..log import log_path
-from .widgets import reveal
+from .widgets import ElideLabel, reveal
 
 
 class SettingsDialog(QDialog):
@@ -100,6 +101,24 @@ class SettingsDialog(QDialog):
         self.key.setPlaceholderText("API 키 (선택)")
         self.key.setToolTip("로그인 없이 공개 링크 목록을 API로 읽을 때 써요")
         right.addWidget(self.key)
+        right.addSpacing(10)
+        title(right, "NAS 저장")
+        self.stage_dir = settings.stage_dir
+        self.stage = QCheckBox("NAS에 저장할 때 내 PC에 먼저 받고 옮기기")
+        self.stage.setToolTip("네트워크 드라이브에 바로 받으면 느리거나 중간에 끊기는 경우에 써요.\n"
+                              "내 PC의 임시 폴더에 다 받은 뒤 NAS로 옮겨요. 임시 폴더가 있는 드라이브에 받는 파일만큼 빈 공간이 필요해요.")
+        self.stage.setChecked(bool(settings.stage_network and settings.stage_dir))
+        self.stage.toggled.connect(self._stage_toggled)
+        right.addWidget(self.stage)
+        row = QHBoxLayout()
+        self.stage_lbl = ElideLabel("")
+        self.stage_lbl.setObjectName("muted")
+        row.addWidget(self.stage_lbl, 1)
+        self.stage_btn = QPushButton("임시 폴더 선택")
+        self.stage_btn.clicked.connect(self._pick_stage)
+        row.addWidget(self.stage_btn)
+        right.addLayout(row)
+        self._show_stage()
         right.addStretch(1)
 
         btns = QHBoxLayout()
@@ -122,6 +141,25 @@ class SettingsDialog(QDialog):
         btns.addWidget(ok)
         root.addLayout(btns)
         self.setMinimumWidth(860)
+
+    def _show_stage(self):
+        self.stage_lbl.setText(self.stage_dir or "임시 폴더를 고르지 않았어요")
+
+    def _pick_stage(self) -> bool:
+        d = QFileDialog.getExistingDirectory(self, "임시 폴더 선택 (내 PC의 빠른 드라이브)", self.stage_dir)
+        if not d:
+            return False
+        d = os.path.normpath(d)
+        if is_network_path(d):
+            QMessageBox.warning(self, "임시 폴더", "임시 폴더는 NAS가 아닌 내 PC의 드라이브에서 골라 주세요.")
+            return False
+        self.stage_dir = d
+        self._show_stage()
+        return True
+
+    def _stage_toggled(self, on: bool):
+        if on and not self.stage_dir and not self._pick_stage():
+            self.stage.setChecked(False)       # 폴더를 고르지 않으면 켜지 않음
 
     def _open_logs(self):
         p = str(log_path())
@@ -157,6 +195,8 @@ class SettingsDialog(QDialog):
         self.s.cleanup_on_exit = self.cleanup.isChecked()
         self.s.resume_on_start = self.resume.isChecked()
         self.s.speed_limit_mb = self.limit.value()
+        self.s.stage_dir = self.stage_dir
+        self.s.stage_network = self.stage.isChecked() and bool(self.stage_dir)
         self.s.keep_awake = self.awake.isChecked()
         self.s.notify_done = self.notify.isChecked()
         self.s.check_updates = self.updates.isChecked()

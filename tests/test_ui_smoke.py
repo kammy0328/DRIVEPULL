@@ -317,3 +317,40 @@ def test_expired_login_shows_in_account_button(win):
     win.svc.auth.expired = True
     win._refresh_downloads()
     assert win.account_btn.text().strip() == "다시 로그인 필요" and "만료" in win.toast.text()
+
+
+# ---------------------------------------------------------------- 0.13
+def test_slow_storage_and_moving_are_shown(win, monkeypatch):
+    import drivepull.ui.main_window as M
+    from drivepull.ui.widgets import PROGRESS_ROLE
+    monkeypatch.setattr(M, "is_network_path", lambda p: True)
+    a = _task("a", "downloading", done_bytes=50, disk_wait=0.8, connections=8)
+    b = _task("b", "moving", done_bytes=100, verify_bytes=40, stage="x", speed=10.0)
+    win.svc.manager.tasks.extend([a, b])
+    win._refresh_downloads()
+    assert _status(win, a) == "다운로드 중 · 저장 위치가 느림" and "먼저 받고" in win._dl_rows[a.uid].toolTip(5)
+    assert _status(win, b) == "저장 위치로 옮기는 중" and win._dl_rows[b.uid].data(2, PROGRESS_ROLE) == 0.4
+    assert win._dl_rows[b.uid].text(4) == "6초"               # 남은 60바이트를 초당 10바이트로
+    a.disk_wait = 0.1
+    win._refresh_downloads()
+    assert _status(win, a) == "다운로드 중 · 8연결"
+
+
+def test_stage_setting_needs_a_local_folder(monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QApplication
+
+    import drivepull.ui.settings_dialog as SD
+    from drivepull.config import Settings
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(Settings, "save", lambda self: None)
+    pick = [""]
+    monkeypatch.setattr(SD.QFileDialog, "getExistingDirectory", lambda *a: pick[0])
+    s = Settings()
+    d = SD.SettingsDialog(s)
+    d.stage.setChecked(True)
+    assert not d.stage.isChecked()                            # 폴더를 고르지 않으면 켜지지 않음
+    pick[0] = str(tmp_path)
+    d.stage.setChecked(True)
+    assert d.stage.isChecked() and str(tmp_path) in d.stage_lbl.text()
+    d._save()
+    assert s.stage_network and s.stage_dir == os.path.normpath(str(tmp_path))
