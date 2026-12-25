@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton, QS
 from . import style
 from .columns import Columns
 from .glass import Panel
-from .widgets import DOT_ROLE, StatusDelegate, make_icon
+from .widgets import DOT_ROLE, NumDelegate, StatusDelegate, make_icon
 
 UID = Qt.UserRole + 1
 
@@ -103,7 +103,8 @@ class WatchPage(QWidget):
         self.cols = Columns(self.tree, "watch3", settings, {0: 290, 1: 190, 2: 100, 3: 100, 4: 190, 5: 104},
                             fixed=(5,), fill_col=0)
         self.tree.setItemDelegateForColumn(1, StatusDelegate(self.tree))
-        self.tree.setFont(style.tabular(self.tree.font()))
+        for col in (2, 3):
+            self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self._open)
         v.addWidget(Panel(self.tree), 1)
         self.empty = QLabel("아직 감시하는 링크가 없어요\n링크를 불러온 뒤 목록 위의 '감시 등록'을 누르세요")

@@ -7,7 +7,7 @@ import sys
 import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
 from . import motion, style
@@ -186,8 +186,7 @@ class ProgressDelegate(QStyledItemDelegate):
             self.timer.stop()
 
     def paint(self, p: QPainter, opt, idx):
-        if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor(style.SELECT))
+        item_bg(p, opt)
         val = idx.data(PROGRESS_ROLE)
         status = idx.data(STATUS_ROLE) or ""
         if val is None:
@@ -236,8 +235,7 @@ class StatusDelegate(QStyledItemDelegate):
     """상태 칸: 색 점 하나와 글자. 색은 점에만 써서 표가 알록달록해지지 않게 한다."""
 
     def paint(self, p: QPainter, opt, idx):
-        if opt.state & QStyle.State_Selected:
-            p.fillRect(opt.rect, QColor(style.SELECT))
+        item_bg(p, opt)
         text = idx.data(Qt.DisplayRole) or ""
         dot = idx.data(DOT_ROLE)
         p.save()
@@ -256,10 +254,28 @@ class StatusDelegate(QStyledItemDelegate):
             x += 18
         fg = idx.data(Qt.ForegroundRole)
         p.setPen(fg.color() if fg is not None else QColor(style.TEXT))
-        p.setFont(opt.font)
+        p.setFont(style.tabular(QFont(opt.font)))        # 남은 초가 바뀔 때 글자가 좌우로 흔들리지 않게
         r = QRectF(x, opt.rect.top(), max(0, opt.rect.right() - x - 4), opt.rect.height())
-        p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, opt.fontMetrics.elidedText(text, Qt.ElideRight, int(r.width())))
+        p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(text, Qt.ElideRight, int(r.width())))
         p.restore()
+
+
+class NumDelegate(QStyledItemDelegate):
+    """숫자 칸(크기·속도·시간·날짜): 폭이 같은 숫자로 그려서 줄마다 자리가 맞고 값이 바뀌어도 흔들리지 않는다.
+    이름 칸에는 쓰지 않는다 (숫자 사이가 벌어져 보임)."""
+
+    def initStyleOption(self, opt, idx):
+        super().initStyleOption(opt, idx)
+        opt.font = style.tabular(QFont(opt.font))
+
+
+def item_bg(p: QPainter, opt) -> None:
+    """직접 그리는 칸도 줄 바탕(마우스 올림·선택)은 다른 칸과 똑같이 (안 그러면 그 칸만 비어 보임)."""
+    w = opt.widget
+    if w is not None:
+        w.style().drawPrimitive(QStyle.PE_PanelItemViewItem, opt, p, w)
+    elif opt.state & QStyle.State_Selected:
+        p.fillRect(opt.rect, QColor(style.SELECT))
 
 
 class NavButton(QPushButton):

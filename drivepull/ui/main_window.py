@@ -33,8 +33,8 @@ from .settings_dialog import SettingsDialog
 from .taskbar import Taskbar
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
-from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, ProgressDelegate,
-                      Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
+from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, NumDelegate,
+                      ProgressDelegate, Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
@@ -139,7 +139,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Drivepull")
         self.resize(1240, 800)
-        self.setMinimumSize(1180, 660)
+        self.setMinimumSize(1200, 660)
         self._build()
         # 마우스 측면 뒤로/앞으로 버튼: 창 어디서 눌러도 썸네일 보기의 폴더 이동에 적용
         # (화면이 다 만들어진 뒤에 켜야 함)
@@ -520,7 +520,8 @@ class MainWindow(QMainWindow):
         self.tree_cols = Columns(self.tree, "files3", self.s,
                                  {0: 400, 1: 190, 2: 84, 3: 60, 4: 72, 5: 112}, fill_col=0)
         self.tree_cols.name_extra = 76        # 이름 앞 썸네일 자리
-        self.tree.setFont(style.tabular(self.tree.font()))
+        for col in (2, 4, 5):
+            self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
         self.names = NameDelegate(self.tree, self.loader)
         self.tree.setItemDelegateForColumn(0, self.names)
         self.tree.setItemDelegateForColumn(1, InfoDelegate(self.tree))
@@ -752,14 +753,15 @@ class MainWindow(QMainWindow):
         self.dl_actions.clicked.connect(self._row_action)
         self.dl.setItemDelegateForColumn(6, self.dl_actions)
         self.dl.setItemDelegateForColumn(5, StatusDelegate(self.dl))
-        self.dl.setFont(style.tabular(self.dl.font()))
+        for col in (1, 3, 4):
+            self.dl.setItemDelegateForColumn(col, NumDelegate(self.dl))
         self._dl_seen: dict[str, tuple] = {}       # 줄마다 마지막으로 그린 내용 (안 바뀐 줄은 다시 쓰지 않음)
         self._pace_told = False                    # 구글 요청 제한 안내를 한 번만
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
-        self.dl_cols = Columns(self.dl, "downloads5", self.s,
-                               {0: 300, 1: 80, 2: 148, 3: 92, 4: 78, 5: 216, 6: 104},
+        self.dl_cols = Columns(self.dl, "downloads6", self.s,
+                               {0: 300, 1: 80, 2: 148, 3: 108, 4: 84, 5: 216, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)

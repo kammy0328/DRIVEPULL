@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit
 from . import style
 from .columns import Columns
 from .glass import Panel
-from .widgets import fmt_size, make_icon, natural_key, reveal
+from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal
 
 FID = Qt.UserRole + 1
 SORT = Qt.UserRole + 2
@@ -87,7 +87,8 @@ class HistoryPage(QWidget):
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.headerItem().setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
         self.cols = Columns(self.tree, "history2", settings, {0: 380, 1: 88, 2: 150, 3: 300}, fill_col=0)
-        self.tree.setFont(style.tabular(self.tree.font()))
+        for col in (1, 2):
+            self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
         self.tree.setSortingEnabled(True)
         self.tree.header().setSortIndicator(2, Qt.DescendingOrder)
         self.tree.itemDoubleClicked.connect(lambda q, _: self._open(q))

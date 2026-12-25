@@ -230,3 +230,38 @@ def test_dark_gradients_are_dithered(app):
     g.bake()
     assert g._pm is not None and g._pm.hasAlphaChannel()    # 유리판은 반투명한 채로
     c.hide()
+
+
+def test_hover_and_selection_cover_hand_painted_cells(win):
+    """직접 그리는 칸(진행률·상태·버튼)도 줄 바탕을 같이 그린다. 안 그러면 선택한 줄에서 그 칸만 비어 보인다."""
+    from PySide6.QtGui import QColor
+    for i in range(2):
+        win.svc.manager.tasks.append(Task(name=f"a{i}.mov", dest=f"/x/a{i}.mov", size=1000, md5="",
+                                          source={"id": str(i)}, status="queued"))
+    win._switch_page(1)
+    win._refresh_downloads()
+    QApplication.processEvents()
+    row = win.dl.topLevelItem(0)
+    vp = win.dl.viewport()
+
+    def cell_color(col):
+        r = win.dl.visualItemRect(row)
+        x = win.dl.columnViewportPosition(col) + win.dl.columnWidth(col) - 3
+        return QColor(vp.grab().toImage().pixel(x, r.top() + 4)).name()
+    before = [cell_color(c) for c in (1, 2, 5, 6)]
+    win.dl.setCurrentItem(row)
+    QApplication.processEvents()
+    after = [cell_color(c) for c in (1, 2, 5, 6)]
+    assert all(a != b for a, b in zip(after, before)), (before, after)
+    assert len(set(after[:3])) == 1                         # 보통 칸과 직접 그리는 칸의 바탕이 같은 색
+
+
+def test_tabular_digits_only_in_number_columns(win):
+    """숫자 칸만 폭이 같은 숫자. 파일 이름까지 그렇게 하면 숫자 사이가 벌어져 보인다."""
+    from PySide6.QtGui import QFont
+    from drivepull.ui.widgets import NumDelegate
+    tnum = QFont.Tag("tnum")
+    assert tnum not in win.dl.font().featureTags() and tnum not in win.tree.font().featureTags()
+    for view, cols in ((win.dl, (1, 3, 4)), (win.tree, (2, 4, 5))):
+        for c in cols:
+            assert isinstance(view.itemDelegateForColumn(c), NumDelegate), (view, c)

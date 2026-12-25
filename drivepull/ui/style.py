@@ -128,7 +128,8 @@ QMessageBox {{
     messagebox-question-icon: url("{ask_svg}"); messagebox-information-icon: url("{info_svg}");
     messagebox-warning-icon: url("{warn_svg}"); messagebox-critical-icon: url("{stop_svg}");
 }}
-QMessageBox QLabel {{ font-size: 14px; }}
+QMessageBox QLabel#qt_msgbox_label {{ min-width: 280px; padding: 10px 8px 12px 2px; }}
+QMessageBox QLabel#qt_msgboxex_icon_label {{ padding: 10px 10px 10px 10px; }}
 QMessageBox QPushButton {{ min-width: 76px; padding: 8px 16px; }}
 QMessageBox QPushButton:default {{
     background: {primary}; color: {ON_ACCENT}; font-weight: 600;
@@ -218,6 +219,8 @@ QTreeWidget {{ background: transparent; border: none; outline: none; }}
 QTreeWidget::item {{ height: 48px; border: none; padding: 0 6px; }}
 QTreeWidget::item:hover {{ background: {GLASS}; }}
 QTreeWidget::item:selected {{ background: {SELECT}; color: {TEXT}; }}
+QTreeWidget::item:first {{ border-top-left-radius: 10px; border-bottom-left-radius: 10px; }}
+QTreeWidget::item:last {{ border-top-right-radius: 10px; border-bottom-right-radius: 10px; }}
 QTreeView::branch {{ background: transparent; }}
 QTreeView::branch:has-children:closed {{ image: url("{right_svg}"); }}
 QTreeView::branch:has-children:open {{ image: url("{down_svg}"); }}

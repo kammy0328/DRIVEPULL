@@ -188,7 +188,7 @@ class DropOverlay(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setOpacity(self._v)
-        p.fillRect(self.rect(), QColor(7, 7, 8, 228))
+        p.fillRect(self.rect(), QColor(7, 7, 8, 246))
         m = int(26 - 8 * self._v)
         p.setPen(QPen(QColor(style.TINT), 1.5, Qt.DashLine))
         p.setBrush(Qt.NoBrush)
