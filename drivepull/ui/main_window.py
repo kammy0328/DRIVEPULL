@@ -754,8 +754,8 @@ class MainWindow(QMainWindow):
         for c in (1, 3, 4):
             self.dl.headerItem().setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.dl.header()
-        self.dl_cols = Columns(self.dl, "downloads3", self.s,
-                               {0: 340, 1: 84, 2: 160, 3: 92, 4: 80, 5: 204, 6: 104},
+        self.dl_cols = Columns(self.dl, "downloads4", self.s,
+                               {0: 320, 1: 84, 2: 160, 3: 92, 4: 80, 5: 236, 6: 104},
                                fixed=(6,), fill_col=0, skip_fit=(2,))
         # 머리글을 누르면 정렬 (처음엔 추가한 순서)
         hh.setSortIndicator(-1, Qt.AscendingOrder)

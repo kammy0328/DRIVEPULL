@@ -581,6 +581,8 @@ class SegmentedDownload:
         self.sync = is_network_path(task.part_path)
         self._sync_fh = None
         self._sync_cost = 0.0
+        self.syncs = 0          # NAS 에 적혔는지 확인한 횟수와 가장 오래 걸린 시간 (로그용)
+        self.sync_max = 0.0
         self.lost = False       # 저장 오류가 났음: 이 뒤로는 진행 상태를 기록하지 않음 (마지막으로 확실한 기록에서 이어받음)
         self.manager_wake: Callable[[], None] = lambda: None
         self.space_check: Callable[[Task], None] = lambda t: None
@@ -638,6 +640,8 @@ class SegmentedDownload:
                 self._fail(storage_error(e))
                 return
             self._sync_cost = time.monotonic() - began
+            self.syncs += 1
+            self.sync_max = max(self.sync_max, self._sync_cost)
         st = {"id": self._content_id(), "size": self.size, "segments": segs}
         tmp = self.task.state_path + ".tmp"
         try:
@@ -1755,6 +1759,8 @@ class DownloadManager:
                                        auto=auto, start=self.learned, limiter=self.limiter,
                                        small=small, sessions=self.sessions,
                                        on_throttle=lambda wait: self._throttled(t, wait))
+                if not getattr(self.settings, "nas_confirm", True):
+                    dl.sync = False
                 dl.manager_wake = self._wake.set
                 dl.space_check = self._space_check
                 holder[0] = dl
@@ -1849,11 +1855,14 @@ class DownloadManager:
                         t.done_bytes = t.size
                     got = max(0, (t.size or 0) - got0)
                     waited = dl.net_time + dl.disk_time
-                    log.info("%s: %s (%s, %.0f초, 평균 %s/s, 연결 %s개, 저장 대기 %.0f%%%s%s)",
+                    log.info("%s: %s (%s, %.0f초, 평균 %s/s, 연결 %s개, 저장 대기 %.0f%%%s%s%s%s)",
                              "이미 있음" if t.status == "skipped" else "완료", t.name, human_size(t.size), took,
-                             human_size(got / took), getattr(dl, "best_target", "?"),
+                             human_size(got / took), "1(작은 파일)" if small else getattr(dl, "best_target", "?"),
                              100 * dl.disk_time / waited if waited else 0,
-                             ", 임시 폴더 거침" if dl.moved else "", ", 검증됨" if t.verified else ", 검증 안 됨")
+                             ", 임시 폴더 거침" if t.stage else "",
+                             ", 검증됨" if t.verified else ", 검증 안 됨",
+                             f", NAS 확인 {dl.syncs}번(최대 {dl.sync_max * 1000:.0f}ms)" if dl.syncs else "",
+                             ", 압축 풂" if t.unzipped else "")
                 else:
                     t.status = "paused"
                 self._dirty = True

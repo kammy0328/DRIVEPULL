@@ -54,6 +54,7 @@ class Settings:
     stage_network: bool = False      # NAS(네트워크 드라이브)에 저장할 때 내 PC 임시 폴더에 먼저 받고 옮기기
     stage_dir: str = ""              # 그 임시 폴더
     small_parallel: bool = True      # 작은 파일(32MB 이하)은 여러 개를 동시에 받기 (구글이 제한하면 자동으로 줄임)
+    nas_confirm: bool = True         # NAS 에 바로 받을 때 NAS 에 적힌 걸 확인한 곳까지만 진행 상태로 기록 (설정 화면에는 없음)
     unzip: bool = True               # 다 받은 zip 은 압축 풀기
     unzip_delete: bool = True        # 다 풀고 푼 파일을 확인한 뒤 zip 파일 삭제
     sort_key: str = "name"           # name | size | type | modified
