@@ -331,3 +331,17 @@ def test_session_pool_keeps_a_few():
     assert len(pool.idle) == 2 and pool.get() is b
     pool.close()
     assert pool.idle == []
+
+
+def test_without_login_fewer_small_files_at_once(small_server, tmp_path):
+    Small.delay = 0.1
+    m = DownloadManager(S(), lambda t: Src(small_server, t), tmp_path / "q.json")
+    m.anonymous = lambda: True
+    assert m.small_cap() == E.ANON_SMALL
+    ts = files(tmp_path, 30)
+    m.add(ts)
+    assert wait(lambda: all_done(ts))
+    assert 3 <= Small.peak <= E.ANON_SMALL
+    m.anonymous = lambda: False
+    assert m.small_cap() == Pacer.START
+    m.shutdown()

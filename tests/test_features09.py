@@ -23,7 +23,7 @@ GB = 1 << 30
 def svc(tmp_path, monkeypatch):
     for n in ("QUEUE_PATH", "HISTORY_PATH", "COPIES_PATH", "WATCH_PATH"):
         monkeypatch.setattr(SV, n, tmp_path / f"{n}.json")
-    monkeypatch.setattr(DownloadManager, "_start", lambda self, t: None)   # 네트워크 없이
+    monkeypatch.setattr(DownloadManager, "_start", lambda self, t, small=False: None)   # 네트워크 없이
     s = SV.Service(Settings())
     yield s
     s.shutdown()

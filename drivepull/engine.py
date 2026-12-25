@@ -39,6 +39,7 @@ NET_WAITS = (20, 40, 60, 120, 300)   # 연결이 끊겼을 때 다시 시도하�
 SYNC_INTERVAL = 3.0        # NAS 에 받을 때: 이 간격으로 "여기까지는 NAS 에 확실히 적힘"을 확인하고 기록
 REWIND = 16 << 20          # 저장 위치가 끊겼다가 이어받을 때 구간마다 이만큼은 다시 받음
 SMALL_FILE = 32 << 20      # 이 크기까지는 "작은 파일": 나누지 않고 요청 하나로 받고, 큰 파일과 따로 여러 개를 동시에 받음
+ANON_SMALL = 4             # 로그인 없이 받을 때 동시에 받는 작은 파일 수 (구글이 로그인 없는 요청을 더 쉽게 막음)
 PER_CONN_RATE = 2 << 20    # 속도 제한 중에는 연결 하나가 최소 이만큼(초당 2MB)은 받도록 연결 수를 줄임
 
 
@@ -211,6 +212,14 @@ class RateLimiter:
             wait = at - now
         if wait > 0:
             stop.wait(min(wait, 30.0))
+
+
+class _WriteFailed(Exception):
+    """받은 데이터를 파일에 쓰다가 난 오류 (네트워크 쪽 오류와 구분하려고 감싼다)."""
+
+    def __init__(self, err: OSError):
+        super().__init__(str(err))
+        self.err = err
 
 
 class TransientError(Exception):
@@ -464,6 +473,7 @@ class Task:
     rewind: bool = False      # 저장 위치가 끊겨서 멈춤: 이어받을 때 구간마다 조금씩 다시 받음
     unzipped: str = ""        # zip 을 풀어 둔 폴더 (풀었을 때만)
     zip_removed: bool = False  # 다 풀고 확인한 뒤 zip 파일을 지움
+    unzip_todo: bool = False  # 압축을 푸는 중에 앱이 꺼짐: 다음에 켜면 이어서 풂
     # 런타임 전용
     speed: float = 0.0
     connections: int = 0
@@ -473,7 +483,7 @@ class Task:
 
     PERSIST = ("name", "dest", "source", "size", "md5", "uid", "status",
                "done_bytes", "error", "note", "retry_at", "limit_hits", "net_hits", "net_mark", "verified", "stage",
-               "rewind", "unzipped", "zip_removed")
+               "rewind", "unzipped", "zip_removed", "unzip_todo")
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.PERSIST}
@@ -482,9 +492,9 @@ class Task:
     def from_dict(cls, d: dict) -> "Task":
         t = cls(**{k: d[k] for k in cls.PERSIST if k in d})
         if t.status == "unzipping":
-            # 압축을 푸는 중에 앱이 꺼짐: 파일은 다 받은 상태. 풀다 만 것은 다음에 풀 때 지우고 다시 품
+            # 압축을 푸는 중에 앱이 갑자기 꺼짐: 파일은 다 받은 상태이므로 다시 받지 않고 압축만 다시 풂
             t.status = "done"
-            t.note = "압축을 풀다가 앱이 꺼졌어요 (zip 파일은 그대로 있어요). 오른쪽 클릭 → 압축 풀기"
+            t.unzip_todo = True
         if t.status in ("downloading", "starting", "queued", "offline") + AFTER:
             t.status = "paused"
             t.was_active = True
@@ -722,8 +732,11 @@ class SegmentedDownload:
                             if allowed <= 0:
                                 break
                             data = chunk[:allowed]
-                            fh.seek(pos)
-                            fh.write(data)
+                            try:
+                                fh.seek(pos)
+                                fh.write(data)
+                            except OSError as e:
+                                raise _WriteFailed(e)
                             wrote = time.perf_counter()
                             with self.lock:
                                 seg.pos = min(seg.pos + len(data), seg.end + 1) if seg.pos == pos else seg.pos
@@ -739,13 +752,13 @@ class SegmentedDownload:
                 except DownloadError as e:
                     self._fail(e)
                     return False
+                except _WriteFailed as w:
+                    # 저장 오류: 같은 파일 핸들로 다시 써 봐야 소용없다 (NAS 가 끊기면 핸들이 죽음).
+                    # 공간 부족 같은 건 바로 오류, 연결 끊김 같은 건 잠시 뒤 파일을 다시 열어 이어받는다.
+                    self.lost = True
+                    self._fail(storage_error(w.err))
+                    return False
                 except (TransientError, requests.RequestException, OSError) as e:
-                    if isinstance(e, OSError) and not isinstance(e, requests.RequestException):
-                        # 저장 오류: 같은 파일 핸들로 다시 써 봐야 소용없다 (NAS 가 끊기면 핸들이 죽음).
-                        # 공간 부족 같은 건 바로 오류, 연결 끊김 같은 건 잠시 뒤 파일을 다시 열어 이어받는다.
-                        self.lost = True
-                        self._fail(storage_error(e))
-                        return False
                     if getattr(e, "throttle", False):
                         with self.lock:
                             self.throttled += 1
@@ -853,7 +866,11 @@ class SegmentedDownload:
                 try:
                     if resp.status_code not in (200, 206):
                         raise TransientError(f"서버 응답 {resp.status_code}")
-                    with open(fs_path(t.part_path), "wb") as fh:
+                    try:
+                        fh = open(fs_path(t.part_path), "wb")
+                    except OSError as e:
+                        raise _WriteFailed(e)
+                    with fh:
                         mark = time.perf_counter()
                         for chunk in resp.iter_content(CHUNK):
                             got = time.perf_counter()
@@ -861,7 +878,10 @@ class SegmentedDownload:
                                 break
                             if not chunk:
                                 continue
-                            fh.write(chunk)
+                            try:
+                                fh.write(chunk)
+                            except OSError as e:
+                                raise _WriteFailed(e)
                             wrote = time.perf_counter()
                             if h is not None:
                                 h.update(chunk)
@@ -881,8 +901,9 @@ class SegmentedDownload:
                 if self._single_done != size:
                     raise TransientError(f"받은 크기가 다름 ({self._single_done}/{size})")
                 reuse = True
-                return self._finish(h.hexdigest() if h is not None else None)
-            except (TransientError, requests.RequestException) as e:
+            except _WriteFailed as w:
+                raise storage_error(w.err)      # 저장 쪽 오류: 공간 부족이면 오류, NAS 끊김이면 기다렸다가 다시
+            except (TransientError, requests.RequestException, OSError) as e:
                 self._single_done = 0
                 if getattr(e, "throttle", False):
                     # 구글이 요청이 많다고 거절: 여기서 붙잡고 다시 두드리지 않고, 전체 속도를 줄인 뒤 나중에 다시 받음
@@ -894,11 +915,13 @@ class SegmentedDownload:
                 if self.stop.wait(getattr(e, "wait", None) or min(20.0, 1.5 ** attempt) + random.random()):
                     self._drop_part()
                     return False
+                continue
             finally:
                 if reuse and self.sessions is not None:
                     self.sessions.put(sess)
                 else:
                     sess.close()
+            return self._finish(h.hexdigest() if h is not None else None)
 
     # ---- 실행
     def run(self) -> bool:
@@ -1268,6 +1291,8 @@ class DownloadManager:
         self.pacer = Pacer()
         self.sessions = SessionPool()
         self._unzip_lock = threading.Lock()   # 압축은 한 번에 하나만 풂 (같은 디스크에서 여러 개를 풀면 더 느림)
+        self._unzip_again: set[str] = set()   # 지난번에 압축을 풀다가 앱이 꺼진 작업: 켜지면 이어서 풂
+        self.anonymous: Callable[[], bool] = lambda: False    # 로그인 없이 받는 중인지 (Service 가 알려줌)
         self.limiter = RateLimiter(lambda: max(0, int(getattr(self.settings, "speed_limit_mb", 0) or 0)) * 1e6)
         self._quit = threading.Event()
         self._wake = threading.Event()
@@ -1478,7 +1503,9 @@ class DownloadManager:
 
     def clear_finished(self) -> None:
         with self.lock:
-            self.tasks = [t for t in self.tasks if t.status not in ("done", "skipped", "canceled")]
+            # 압축을 풀고 있거나 풀 차례인 zip 은 남김
+            self.tasks = [t for t in self.tasks if t.status not in ("done", "skipped", "canceled")
+                          or t.unzip_todo or t.uid in self._running]
             self._dirty = True
 
     def pause_all(self) -> None:
@@ -1580,6 +1607,8 @@ class DownloadManager:
                     continue
                 if t.was_active:
                     self.interrupted.append(t.uid)
+                if t.unzip_todo:
+                    self._unzip_again.add(t.uid)
                 self.tasks.append(t)
         if self.tasks:
             log.info("이전 목록 %d개 (받는 중이던 것 %d개)", len(self.tasks), len(self.interrupted))
@@ -1610,6 +1639,12 @@ class DownloadManager:
                 live = self._pick(self._running) if self._running else {}
                 if not self.hold:
                     self._start_queued(now, live)
+                    if self._unzip_again:
+                        again, self._unzip_again = self._unzip_again, set()
+                        for t in self._pick(again).values():
+                            t.unzip_todo = False
+                            if self.wants_unzip(t):
+                                self.unzip([t.uid], manual=False)
                 dt = now - last_stat
                 if dt >= 0.5:
                     for uid, (_, _, holder) in self._running.items():
@@ -1643,6 +1678,11 @@ class DownloadManager:
         cap = self.pacer.limit
         if not self.pacer.hits:
             cap = max(cap, int(self.settings.concurrent_files))     # 동시 파일 수를 더 크게 잡아 뒀으면 그만큼은 받음
+        try:
+            if self.anonymous():
+                cap = min(cap, max(ANON_SMALL, int(self.settings.concurrent_files)))
+        except Exception:  # noqa: BLE001
+            pass
         return cap
 
     def _start_queued(self, now: float, live: dict) -> None:
@@ -1833,12 +1873,12 @@ class DownloadManager:
         from .unzip import is_zip
         return bool(getattr(self.settings, "unzip", False)) and is_zip(t.dest)
 
-    def _unzip(self, t: Task, stop: threading.Event, job, delete: bool | None = None) -> None:
+    def _unzip(self, t: Task, stop: threading.Event, job, auto: bool = True) -> None:
         """다 받은 zip 을 풀고, 푼 파일을 확인한 뒤 (설정에 따라) zip 을 지운다.
+        auto=False 는 사용자가 직접 푼 경우: zip 을 지우지 않는다.
         어떤 경우에도 예외를 내지 않는다: 못 풀면 zip 은 그대로 두고 이유만 적는다."""
         from . import unzip
-        if delete is None:
-            delete = bool(getattr(self.settings, "unzip_delete", False))
+        delete = auto and bool(getattr(self.settings, "unzip_delete", False))
         t.status = "unzipping"
         t.verify_bytes = 0
         self._wake.set()
@@ -1851,25 +1891,37 @@ class DownloadManager:
             last[0] = done
 
         kept = " (zip 파일은 그대로 있어요)"
+
+        def stopped() -> None:
+            # 앱이 꺼지면서 멈춘 거면 다음에 켰을 때 이어서 풀고, 직접 멈춘 거면 그대로 둠
+            closing = t.uid in self._resume_next
+            t.unzip_todo = closing and auto
+            t.note = "" if t.unzip_todo else "압축 풀기를 멈춤" + kept
+
+        t.unzip_todo = auto
+        self._dirty = True
         while not self._unzip_lock.acquire(timeout=0.2):
             if stop.is_set():
-                t.note = "압축 풀기를 멈춤" + kept
+                stopped()
                 return
         try:
             began = time.monotonic()
             try:
                 res = unzip.extract(t.dest, stop=stop, progress=progress, check=delete)
             except unzip.Stopped:
-                t.note = "압축 풀기를 멈춤" + kept
+                stopped()
                 return
             except unzip.UnzipError as e:
+                t.unzip_todo = False
                 t.note = f"압축을 풀지 못함: {e}" + kept
                 log.warning("압축 풀기 실패: %s (%s)", t.name, e)
                 return
             except Exception as e:  # noqa: BLE001
+                t.unzip_todo = False
                 t.note = f"압축을 풀지 못함: {e!r}" + kept
                 log.error("압축 풀기 오류: %s", t.name, exc_info=e)
                 return
+            t.unzip_todo = False
             t.unzipped = res.path
             note = f"압축 풂: 파일 {res.files:,}개 → {os.path.basename(res.path)}"
             if delete and not res.names_ok:
@@ -1887,8 +1939,8 @@ class DownloadManager:
         finally:
             self._unzip_lock.release()
 
-    def unzip(self, uids) -> int:
-        """다 받은 zip 을 지금 푼다 (오른쪽 클릭 → 압축 풀기). zip 은 지우지 않는다. 시작한 개수."""
+    def unzip(self, uids, manual: bool = True) -> int:
+        """다 받은 zip 을 지금 푼다. manual: 오른쪽 클릭 → 압축 풀기 (zip 은 지우지 않음). 시작한 개수."""
         from .unzip import is_zip
         n = 0
         with self.lock:
@@ -1900,16 +1952,16 @@ class DownloadManager:
                 job = _Job(t)
                 t.status = "unzipping"
                 t.verify_bytes = 0
-                th = threading.Thread(target=self._run_unzip, args=(t, stop, job), daemon=True)
+                th = threading.Thread(target=self._run_unzip, args=(t, stop, job, not manual), daemon=True)
                 self._running[t.uid] = (th, stop, [job, 0, 0.0, 0.0])
                 th.start()
                 n += 1
             self._dirty = True
         return n
 
-    def _run_unzip(self, t: Task, stop: threading.Event, job) -> None:
+    def _run_unzip(self, t: Task, stop: threading.Event, job, auto: bool = False) -> None:
         try:
-            self._unzip(t, stop, job, delete=False)
+            self._unzip(t, stop, job, auto)
         finally:
             with self.lock:
                 want = self._want.pop(t.uid, None)
@@ -1920,6 +1972,12 @@ class DownloadManager:
                     self.tasks.remove(t)
                 self._dirty = True
             self._wake.set()
+            hook = getattr(self, "_done_hook", None)
+            if hook and t.unzipped:
+                try:
+                    hook(t)         # 받은 기록의 위치를 풀린 폴더로 고침
+                except Exception:  # noqa: BLE001
+                    pass
 
     def shutdown(self, timeout: float = 10.0) -> None:
         with self.lock:

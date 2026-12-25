@@ -17,7 +17,7 @@ def win(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     for n in ("QUEUE_PATH", "HISTORY_PATH", "COPIES_PATH", "WATCH_PATH"):
         monkeypatch.setattr(SV, n, tmp_path / f"{n}.json")
-    monkeypatch.setattr(DownloadManager, "_start", lambda self, t: None)
+    monkeypatch.setattr(DownloadManager, "_start", lambda self, t, small=False: None)
     monkeypatch.setattr(Settings, "save", lambda self: None)
     s = Settings()
     s.last_save_dir = str(tmp_path / "지난번")

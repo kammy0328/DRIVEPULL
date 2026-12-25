@@ -32,6 +32,7 @@ class Service:
         self.copies = CopyRegistry(COPIES_PATH)
         self._deleting: list[threading.Thread] = []
         self.manager._cleanup_hook = self._cleanup
+        self.manager.anonymous = lambda: not self.api().usable
         self.manager._done_hook = self.history.record
         self.manager.load_queue()
         # 강제 종료 등으로 정리 못 하고 남은 완료 항목도 시작할 때 정리

@@ -1756,7 +1756,8 @@ class MainWindow(QMainWindow):
             parts.append(f"구글 요청 제한 · {rest}초 쉬는 중" if rest else f"구글 요청 제한 · 작은 파일 {at_once}개씩")
             if not self._pace_told:
                 self._pace_told = True
-                self._toast("구글이 요청이 많다고 잠깐 막았어요. 속도를 줄였다가 자동으로 다시 올려요.")
+                self._toast("구글이 요청이 많다고 잠깐 막았어요. 속도를 줄였다가 자동으로 다시 올려요."
+                            + ("" if self.svc.api().usable else " 구글 로그인을 하면 덜 막혀요."))
         elif not slowed:
             self._pace_told = False
         if active:
@@ -1902,6 +1903,9 @@ class MainWindow(QMainWindow):
             msg += f"\n오류 {len(errs)}개: {errs[0].name}" + (" 외" if len(errs) > 1 else "")
         if paused:
             msg += f"\n일시정지·취소 {len(paused)}개"
+        kept = [t for t in done if not t.unzipped and t.note.startswith("압축을 풀지 못함")]
+        if kept:
+            msg += f"\n압축을 못 푼 zip {len(kept)}개: {kept[0].name}" + (" 외" if len(kept) > 1 else "")
         if self.s.notify_done and self.tray is not None:
             from PySide6.QtWidgets import QSystemTrayIcon
             self.tray.showMessage(title, msg, QSystemTrayIcon.Warning if errs else QSystemTrayIcon.Information,

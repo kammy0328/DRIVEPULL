@@ -267,3 +267,85 @@ def test_hard_error_message_kept(tmp_path):
     e = OSError(errno.EACCES, "Permission denied")
     got = storage_error(e, "파일을 열 수 없습니다")
     assert isinstance(got, DownloadError) and str(got).startswith("파일을 열 수 없습니다")
+
+
+class Bytes:
+    """내용이 정해진 가짜 드라이브 파일 (작은 파일용)."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def open(self, sess, start, end):
+        data = self.data
+
+        class R:
+            status_code = 200
+            headers = {}
+
+            def iter_content(self, n):
+                for i in range(0, len(data), 4096):
+                    yield data[i:i + 4096]
+
+            def close(self):
+                pass
+        return R()
+
+
+def test_small_files_also_wait_for_the_nas(tmp_path, monkeypatch, quick):
+    class Sm(S):
+        small_parallel = True
+    nas = Nas(monkeypatch, tmp_path / "nas")
+    os.makedirs(tmp_path / "nas")
+    data = os.urandom(300_000)
+    m = DownloadManager(Sm(), lambda t: Bytes(data), tmp_path / "q.json")
+    ts = [Task(name=f"{i}.jpg", dest=str(tmp_path / "nas" / f"{i}.jpg"), source={"id": str(i)}, size=len(data),
+               md5=hashlib.md5(data).hexdigest()) for i in range(5)]
+    nas.down = True
+    m.add(ts)
+    assert wait(lambda: all(t.status == "offline" for t in ts)), [(t.status, t.error) for t in ts]
+    assert all(t.error.startswith("저장 위치") for t in ts)
+    nas.down = False
+    assert wait(lambda: all(t.status == "done" for t in ts)), [(t.status, t.error) for t in ts]
+    assert all(open(t.dest, "rb").read() == data and t.verified for t in ts)
+    m.shutdown()
+
+
+def test_small_file_disk_full_is_an_error(tmp_path, monkeypatch, quick):
+    class Sm(S):
+        small_parallel = True
+    nas = Nas(monkeypatch, tmp_path / "nas", err=lambda: OSError(errno.ENOSPC, "No space left on device"))
+    os.makedirs(tmp_path / "nas")
+    data = os.urandom(100_000)
+    m = DownloadManager(Sm(), lambda t: Bytes(data), tmp_path / "q.json")
+    t = Task(name="a.jpg", dest=str(tmp_path / "nas" / "a.jpg"), source={"id": "a"}, size=len(data))
+    nas.down = True
+    m.add([t])
+    assert wait(lambda: t.status == "error"), (t.status, t.error)
+    assert "공간" in t.error
+    m.shutdown()
+
+
+def test_network_hiccup_is_not_mistaken_for_storage(tmp_path, monkeypatch, quick):
+    """받는 쪽(네트워크)에서 새어 나온 오류는 저장 오류로 치지 않는다."""
+    class Leaky:
+        calls = 0
+
+        def open(self, sess, start, end):
+            Leaky.calls += 1
+
+            class R:
+                status_code = 200
+                headers = {}
+
+                def iter_content(self, n):
+                    if Leaky.calls < 3:
+                        raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+                    yield b"x" * 1000
+
+                def close(self):
+                    pass
+            return R()
+    monkeypatch.setattr(E.random, "random", lambda: 0.0)
+    t = Task(name="a.jpg", dest=str(tmp_path / "a.jpg"), source={"id": "a"}, size=1000)
+    dl = SegmentedDownload(t, Leaky(), 2, threading.Event(), small=True)
+    assert dl.run() is True and Leaky.calls == 3 and os.path.getsize(t.dest) == 1000

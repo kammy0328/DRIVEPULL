@@ -456,7 +456,96 @@ def test_unpacking_does_not_hold_a_download_slot(tmp_path, monkeypatch):
     m.shutdown()
 
 
-def test_app_closed_while_unpacking(tmp_path):
+def test_app_killed_while_unpacking(tmp_path):
     t = Task.from_dict({"name": "a.zip", "dest": "/x/a.zip", "source": {"id": "a"}, "status": "unzipping",
                         "size": 10, "done_bytes": 10})
-    assert t.status == "done" and "압축" in t.note and not t.was_active     # 다시 받지 않음
+    assert t.status == "done" and t.unzip_todo and not t.was_active       # 다시 받지 않고 압축만 다시 풂
+
+
+def test_closing_the_app_mid_unpack_continues_next_time(tmp_path, monkeypatch):
+    data = zip_bytes({f"m/{i}.bin": BIG for i in range(8)})
+    gate = threading.Event()
+    real = U.extract
+
+    def held(*a, **k):
+        gate.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(U, "extract", held)
+    m = DownloadManager(S(), lambda t: ZipSource(data), tmp_path / "q.json")
+    t = zip_task(tmp_path, data, "m.zip")
+    m.add([t])
+    assert wait(lambda: t.status == "unzipping")
+    threading.Timer(0.3, gate.set).start()
+    m.shutdown()                                                  # 푸는 중에 앱을 끔
+    assert t.status == "done" and t.unzip_todo and os.path.exists(t.dest) and not t.unzipped
+    assert os.listdir(tmp_path / "out") == ["m.zip"]             # 풀다 만 흔적 없음
+    # 다시 켬: 완료 항목은 목록에서 정리되지만, 풀 차례인 zip 은 남아서 이어서 풂
+    monkeypatch.setattr(U, "extract", real)
+    m2 = DownloadManager(S(), lambda t: ZipSource(data), tmp_path / "q.json")
+    m2.hold = True
+    m2.load_queue()
+    m2.clear_finished()
+    (t2,) = m2.snapshot()
+    assert t2.unzip_todo and t2.status == "done"
+    m2.hold = False
+    assert wait(lambda: t2.zip_removed), (t2.status, t2.note)
+    assert wait(lambda: t2.status == "done")
+    assert len(tree(tmp_path / "out" / "m")) == 8 and not os.path.exists(t2.dest) and not t2.unzip_todo
+    m2.shutdown()
+
+
+def test_stopping_by_hand_does_not_come_back(tmp_path, monkeypatch):
+    data = zip_bytes({f"m/{i}.bin": BIG for i in range(8)})
+    gate = threading.Event()
+    real = U.extract
+
+    def held(*a, **k):
+        gate.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(U, "extract", held)
+    m = DownloadManager(S(), lambda t: ZipSource(data), tmp_path / "q.json")
+    t = zip_task(tmp_path, data, "m.zip")
+    m.add([t])
+    assert wait(lambda: t.status == "unzipping")
+    m.pause([t.uid])
+    gate.set()
+    assert wait(lambda: t.status == "done")
+    assert not t.unzip_todo and "멈춤" in t.note and os.path.exists(t.dest)
+    m.shutdown()
+
+
+def test_pause_all_lets_unpacking_finish(tmp_path, monkeypatch):
+    data = zip_bytes({"a.txt": b"1", "b.txt": b"2"})
+    gate = threading.Event()
+    real = U.extract
+
+    def held(*a, **k):
+        gate.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(U, "extract", held)
+    m = DownloadManager(S(), lambda t: ZipSource(data), tmp_path / "q.json")
+    t = zip_task(tmp_path, data, "z.zip")
+    m.add([t])
+    assert wait(lambda: t.status == "unzipping")
+    m.pause_all()
+    gate.set()
+    assert wait(lambda: t.status == "done" and t.zip_removed), t.note
+    m.shutdown()
+
+
+def test_big_zip_goes_through_the_normal_download_then_unpacks(tmp_path, monkeypatch):
+    import drivepull.engine as E
+    monkeypatch.setattr(E, "SMALL_FILE", 1000)                   # 이 zip 은 '큰 파일' 방식(구간 나눠 받기)으로
+    monkeypatch.setattr(E, "MIN_SPLIT", 100_000)
+    data = zip_bytes({f"프록시/{i:02d}.mov": os.urandom(150_000) for i in range(6)})
+    m = DownloadManager(S(), lambda t: ZipSource(data), tmp_path / "q.json")
+    t = zip_task(tmp_path, data, "프록시.zip")
+    seen = set()
+    m.add([t])
+    while t.status != "done":
+        seen.add(t.status)
+        time.sleep(0.002)
+    assert wait(lambda: t.zip_removed)
+    assert len(tree(tmp_path / "out" / "프록시")) == 6 and t.verified
+    assert os.listdir(tmp_path / "out") == ["프록시"]
+    m.shutdown()
