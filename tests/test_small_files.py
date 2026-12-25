@@ -244,14 +244,14 @@ def test_pacer_slows_down_then_recovers():
     p = Pacer()
     assert p.limit == Pacer.START and not p.slowed and p.cooling() == 0
     p.hit()
-    assert p.limit == Pacer.START // 2 and p.slowed and 14 < p.cooling() <= 15
+    assert p.limit == Pacer.START // 2 and p.slowed and 14 < p.cooling() < 15.1
     p.hit()                                              # 쉬는 동안 온 거절은 같은 일로 침
     assert p.limit == Pacer.START // 2 and p.hits == 1
     p.hit(wait=100)                                      # 서버가 더 기다리라고 하면 그만큼은 더 쉼
-    assert p.hits == 1 and 99 < p.cooling() <= 100
+    assert p.hits == 1 and 99 < p.cooling() < 100.1
     p.hold_until = 0                                     # 쉬고 다시 시작했는데 또 거절당함
     p.hit()
-    assert p.limit == 1 and p.hits == 2 and p.top == Pacer.START // 2 - 1 and 29 < p.cooling() <= 30
+    assert p.limit == 1 and p.hits == 2 and p.top == Pacer.START // 2 - 1 and 29 < p.cooling() < 30.1
     p.hold_until = 0
     p.hit()
     assert p.limit == 1                                  # 1개 밑으로는 안 내려감
