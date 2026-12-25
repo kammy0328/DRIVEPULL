@@ -133,37 +133,43 @@ class ProgressDelegate(QStyledItemDelegate):
         super().__init__(view)
         self.view = view
         self.shown: dict[str, float] = {}      # 화면에 그리는 값 (실제 값을 부드럽게 따라감)
+        self.live: dict[str, tuple] = {}       # 지금 움직이는 줄만
         self.phase = 0.0
         self.timer = QTimer(view, interval=33, timeout=self._tick)
 
-    def wake(self):
-        """값이 바뀌었을 때 부른다. 움직일 게 없으면 스스로 멈춘다."""
-        need = len(self.shown) != self.view.topLevelItemCount()
-        for i in range(self.view.topLevelItemCount()):
-            q = self.view.topLevelItem(i)
-            val, st = q.data(2, PROGRESS_ROLE) or 0.0, q.data(2, STATUS_ROLE)
-            cur = self.shown.setdefault(q.data(0, UID_ROLE), val)      # 표가 아직 안 보여도 시작 값은 기억해 둠
-            need = need or cur != val or st in self.MOVING
-        if need and self.view.isVisible() and not self.timer.isActive():
+    def wake(self, rows: dict | None = None, alive=None):
+        """값이 바뀌었을 때 부른다. rows: {uid: (값, 상태)} 중 움직이는 줄만 따라가고, 움직일 게 없으면 스스로 멈춘다.
+        (줄이 수천 개여도 매 프레임 전부 훑지 않게, 받는 중이거나 값이 바뀐 줄만 넘겨받는다.)"""
+        if rows is None:
+            rows = {}
+            for i in range(self.view.topLevelItemCount()):
+                q = self.view.topLevelItem(i)
+                rows[q.data(0, UID_ROLE)] = (q.data(2, PROGRESS_ROLE) or 0.0, q.data(2, STATUS_ROLE))
+            alive = set(rows)
+        live = {}
+        for uid, (val, st) in rows.items():
+            cur = self.shown.setdefault(uid, val)      # 표가 아직 안 보여도 시작 값은 기억해 둠
+            if cur != val or st in self.MOVING:
+                live[uid] = (val, st)
+        self.live = live
+        if alive is not None:
+            for k in [k for k in self.shown if k not in alive]:
+                del self.shown[k]
+        if live and self.view.isVisible() and not self.timer.isActive():
             self.timer.start()
 
     def _tick(self):
         busy = False
-        alive = set()
-        for i in range(self.view.topLevelItemCount()):
-            q = self.view.topLevelItem(i)
-            uid, val, st = q.data(0, UID_ROLE), q.data(2, PROGRESS_ROLE) or 0.0, q.data(2, STATUS_ROLE)
-            alive.add(uid)
+        on = motion.enabled()
+        for uid, (val, st) in self.live.items():
             cur = self.shown.get(uid, val)
-            if not motion.enabled() or val < cur - 0.02 or abs(val - cur) < 0.0005:
+            if not on or val < cur - 0.02 or abs(val - cur) < 0.0005:
                 cur = val                      # 뒤로 가는 건(검증 시작, 처음부터 다시) 바로 바꿈
             else:
                 cur += (val - cur) * 0.14
                 busy = True
             self.shown[uid] = cur
-            busy = busy or (st in self.MOVING and motion.enabled())
-        for k in [k for k in self.shown if k not in alive]:
-            del self.shown[k]
+            busy = busy or (st in self.MOVING and on)
         self.phase = (self.phase + 0.018) % 1.0
         vp = self.view.viewport()
         vp.update(self.view.columnViewportPosition(2), 0, self.view.columnWidth(2), vp.height())

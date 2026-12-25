@@ -167,7 +167,11 @@ def safe_name(name: str) -> str:
     if name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
                                         *(f"LPT{i}" for i in range(1, 10))}:
         name = "_" + name
-    return name[:200]
+    if len(name) > 200:      # 너무 긴 이름은 줄이되 확장자는 남김
+        stem, ext = os.path.splitext(name)
+        ext = ext if len(ext) <= 16 else ""
+        name = (stem[:200 - len(ext)].rstrip(". ") or "_") + ext
+    return name
 
 
 # ---------------------------------------------------------------- API 오류 처리

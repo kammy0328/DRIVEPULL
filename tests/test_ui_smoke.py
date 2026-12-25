@@ -51,33 +51,6 @@ def test_ui_colors_are_neutral():
             assert v[1:3] == v[3:5] == v[5:7], (k, v)
 
 
-@pytest.fixture()
-def win(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QApplication
-
-    import drivepull.service as SV
-    from drivepull.config import Settings
-    from drivepull.engine import DownloadManager
-    from drivepull.ui.main_window import MainWindow
-    app = QApplication.instance() or QApplication([])
-    for n in ("QUEUE_PATH", "HISTORY_PATH", "COPIES_PATH", "WATCH_PATH"):
-        monkeypatch.setattr(SV, n, tmp_path / f"{n}.json")
-    monkeypatch.setattr(DownloadManager, "_start", lambda self, t: None)
-    monkeypatch.setattr(Settings, "save", lambda self: None)
-    s = Settings()
-    s.last_save_dir = str(tmp_path / "지난번")
-    s.check_updates = False
-    svc = SV.Service(s)
-    w = MainWindow(svc, s)
-    w.show()
-    app.processEvents()
-    yield w
-    w._dl_timer.stop()
-    svc.shutdown()
-    w.loader.shutdown()
-    w.hide()
-
-
 def _tree(rid="r"):
     from drivepull.drive import DriveItem
     return DriveItem(id=rid, name="폴더", is_folder=True, children=[DriveItem(id=rid + "1", name="a.mov", size=10)])
@@ -273,7 +246,7 @@ def test_first_moves_row_to_top(win):
     win._dl_reorder = True
     win._refresh_downloads()
     assert [win.dl.topLevelItem(i).text(0) for i in range(3)] == ["c", "a", "b"]
-    assert win.dl.itemWidget(win.dl.topLevelItem(0), 6) is not None
+    assert win.dl.itemDelegateForColumn(6) is win.dl_actions
 
 
 def test_recent_links_and_history_page(win, tmp_path):

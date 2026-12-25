@@ -40,6 +40,8 @@ class HistoryPage(QWidget):
         super().__init__(parent)
         self.h = svc.history
         self._ver = -1
+        self._built_at = 0.0     # 마지막으로 목록을 그린 때와 걸린 시간
+        self._cost = 0.0
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(14)
@@ -106,6 +108,10 @@ class HistoryPage(QWidget):
     def refresh(self, force: bool = False):
         if not force and self._ver == self.h.version:
             return
+        # 기록이 수천 개면 다시 그리는 데 시간이 걸려서, 작은 파일이 연달아 끝날 때 매번 그리지 않고 조금 모아서 그림
+        started = time.monotonic()
+        if not force and started - self._built_at < min(3.0, self._cost * 10):
+            return
         self._ver = self.h.version
         text = self.search.text().strip().lower()
         every = self.h.items()
@@ -146,6 +152,8 @@ class HistoryPage(QWidget):
         self.empty.setVisible(not rows)
         self.empty.setText("검색 결과가 없어요" if every else "아직 받은 파일이 없어요\n다 받은 파일은 여기에서 다시 찾을 수 있어요")
         self._sel_changed()
+        self._built_at = time.monotonic()
+        self._cost = self._built_at - started
 
     def _sel_changed(self):
         on = bool(self.tree.selectedItems())
