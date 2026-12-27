@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit
 from . import style
 from .columns import Columns
 from .glass import EmptyState, Panel
-from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal
+from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal, safe_lt
 
 FID = Qt.UserRole + 1
 SORT = Qt.UserRole + 2
@@ -25,6 +25,7 @@ def folder_of(path: str) -> str:
 
 
 class HistItem(QTreeWidgetItem):
+    @safe_lt
     def __lt__(self, other):
         tw = self.treeWidget()
         col = tw.sortColumn() if tw else 2
@@ -199,6 +200,7 @@ class HistoryPage(QWidget):
         m.addSeparator()
         a_del = m.addAction("기록에서 지우기")
         act = m.exec(self.tree.viewport().mapToGlobal(pos))
+        m.deleteLater()
         if act == a_open:
             self._open(qs[0])
         elif act == a_copy:

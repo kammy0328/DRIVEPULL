@@ -62,6 +62,20 @@ def import_client_secret(path: str) -> None:
     CLIENT_SECRET_PATH.write_text(json.dumps(data), encoding="utf-8")
 
 
+def login_message(e: BaseException) -> str:
+    """로그인하다 난 오류를 사람이 알아볼 말로."""
+    text = str(e)
+    if type(e).__name__ == "WSGITimeoutError":
+        return "브라우저에서 로그인을 마치지 않아서 시간이 초과됐어요"
+    if "access_denied" in text:
+        return "구글 화면에서 취소했거나, 이 계정이 테스트 사용자로 등록돼 있지 않아요"
+    if "scope has changed" in text.lower():
+        return "드라이브 권한이 빠졌어요. 다시 로그인하면서 권한 항목을 모두 체크해 주세요"
+    if isinstance(e, requests.RequestException):
+        return "인터넷 연결을 확인해 주세요"
+    return text or e.__class__.__name__
+
+
 def _request():
     """로그인 확인용 요청. 기본은 120초까지 기다려서, 인터넷이 불안하면 앱을 켠 뒤 한참 동안 아무것도 받지 못한다."""
     from functools import partial

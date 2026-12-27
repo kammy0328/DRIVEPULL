@@ -133,6 +133,7 @@ class Columns(QObject):
         m.addSeparator()
         a3 = m.addAction("기본 너비로")
         act = m.exec(hh.mapToGlobal(pos))
+        m.deleteLater()
         if act is None:
             return
         if act == a1:

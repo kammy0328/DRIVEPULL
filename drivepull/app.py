@@ -1,6 +1,7 @@
 """DRIVEPULL 실행 진입점."""
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import sys
@@ -239,5 +240,24 @@ def main() -> int:
     return code
 
 
+def run() -> None:
+    """앱을 실행하고, 끝나면 프로세스를 바로 끝낸다.
+    그냥 돌아가면 파이썬이 뒤에서 응답을 기다리는 작업(썸네일, 파일 정보 읽기)이 끝날 때까지 1분 가까이 남아 있다.
+    그동안 실행 파일이 잠겨 있어서 업데이트 설치가 실패할 수 있다. 저장할 것은 main() 안에서 모두 저장했다."""
+    try:
+        code = main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    except BaseException:  # noqa: BLE001
+        sys.excepthook(*sys.exc_info())
+        code = 1
+    for f in (logging.shutdown, *(s.flush for s in (sys.stdout, sys.stderr) if s is not None)):
+        try:
+            f()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(code or 0)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    run()

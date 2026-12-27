@@ -39,7 +39,8 @@ def save_json(path, data, indent: Optional[int] = None) -> bool:
         try:
             if callable(data):
                 data = data()
-            with open(tmp, "w", encoding="utf-8") as f:
+            # errors: 이모지가 중간에서 잘린 이름 하나 때문에 목록 전체가 저장되지 않는 일이 없게
+            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
                 json.dump(data, f, ensure_ascii=False, indent=indent)
                 f.flush()
                 os.fsync(f.fileno())        # 내용이 디스크에 적히기 전에 이름만 바뀌면, 정전 때 빈 파일이 남는다

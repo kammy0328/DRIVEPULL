@@ -171,17 +171,29 @@ def list_link(api: "DriveAPI", link: DriveLink, progress=None, cancel=None) -> D
 def safe_name(name: str) -> str:
     # 맥에서 올린 파일은 한글이 자모 분리형(NFD)이라 Windows에서 "ㅎㅏㄴㄱㅡㄹ"처럼 보임 → 조합형(NFC)
     name = unicodedata.normalize("NFC", name)
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
+    # 반쪽짜리 글자(\ud800~\udfff: 이모지가 중간에서 잘린 이름)는 파일로도, 목록 기록으로도 저장할 수 없음
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]', "_", name).strip().rstrip(". ")
     if not name:
         name = "_"
-    if name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
-                                        *(f"LPT{i}" for i in range(1, 10))}:
+    if name.upper().split(".")[0].rstrip() in _RESERVED:
         name = "_" + name
-    if len(name) > 200:      # 너무 긴 이름은 줄이되 확장자는 남김
-        stem, ext = os.path.splitext(name)
-        ext = ext if len(ext) <= 16 else ""
-        name = (stem[:200 - len(ext)].rstrip(". ") or "_") + ext
-    return name
+    return cut_name(name, 200, "utf-16-le", 2)
+
+
+_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", *(f"{p}{i}" for p in ("COM", "LPT") for i in "123456789¹²³")}
+
+
+def cut_name(name: str, limit: int, enc: str = "utf-8", unit: int = 1) -> str:
+    """너무 긴 이름은 줄이되 확장자는 남김. Windows 는 UTF-16 단위로 255 (이모지는 2),
+    리눅스로 된 NAS 는 UTF-8 로 255바이트 (한글은 한 글자가 3바이트라 85자)까지."""
+    size = lambda s: len(s.encode(enc, "replace")) // unit  # noqa: E731
+    if size(name) <= limit:
+        return name
+    stem, ext = os.path.splitext(name)
+    if len(ext) > 16 or size(ext) > limit // 2:
+        stem, ext = name, ""
+    room = (limit - size(ext)) * unit
+    return (stem.encode(enc, "replace")[:room].decode(enc, "ignore").rstrip(". ") or "_") + ext
 
 
 # ---------------------------------------------------------------- API 오류 처리

@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import subprocess
 import sys
 import time
+from functools import lru_cache, wraps
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
+from ..log import log
 from . import motion, style
 
 PROGRESS_ROLE = Qt.UserRole + 10
@@ -546,9 +549,23 @@ def make_icon(kind: str, color: str = "#c2c2cc", size: int = 16):
 
 
 # ---------------------------------------------------------------- 정렬
-_NUM = __import__("re").compile(r"(\d+)")
+_NUM = re.compile(r"(\d+)")
 
 
-def natural_key(name: str):
-    """A2 < A10 처럼 숫자를 숫자로 비교 (클립 이름 A001_C002 정렬용)."""
-    return [int(x) if x.isdigit() else x.lower() for x in _NUM.split(name)]
+def safe_lt(fn):
+    """정렬 비교 중에 오류가 나면 Qt 안에서 앱이 통째로 꺼진다. 어떤 경우에도 순서가 틀릴 뿐 꺼지지는 않게."""
+    @wraps(fn)
+    def lt(self, other):
+        try:
+            return bool(fn(self, other))
+        except Exception:  # noqa: BLE001
+            log.exception("정렬 비교 실패: %r / %r", self.text(0), other.text(0))
+            return False
+    return lt
+
+
+@lru_cache(maxsize=65536)
+def natural_key(name: str) -> tuple:
+    """A2 < A10 처럼 숫자를 숫자로 비교 (클립 이름 A001_C002 정렬용).
+    나눈 조각은 글자, 숫자, 글자 … 순서다. isdigit() 로 고르면 '①01.mov' 의 ① 도 숫자라고 해서 오류가 나고 앱이 꺼졌음."""
+    return tuple(int(x) if i % 2 else x.lower() for i, x in enumerate(_NUM.split(name)))

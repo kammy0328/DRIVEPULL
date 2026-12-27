@@ -11,7 +11,7 @@ from pathlib import Path
 from .store import save_json
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.17.0"
+APP_VERSION = "0.17.1"
 
 
 def app_dir() -> Path:

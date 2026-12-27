@@ -190,3 +190,35 @@ def test_small_files_and_zip_on_share(share, tmp_path):
         assert sorted(os.listdir(folder)) == sorted(list(blobs) + ["비하인드 스틸"])
     finally:
         m.shutdown()
+
+
+def test_how_windows_reports_an_unreachable_share(tmp_path):
+    """닿지 않는 NAS 와 정말 없는 파일을 구분하는 근거: 파일 열기는 번호 없이 '없음'이라고만 하고, os 함수는 번호를 준다."""
+    from drivepull.engine import Listing, StorageError, really_missing, storage_error
+    gone = r"\\localhost\no_such_share_dp\a\b.mov"
+    with pytest.raises(OSError) as e:
+        open(gone, "rb")
+    print("open:", repr(e.value), getattr(e.value, "winerror", None))
+    assert isinstance(storage_error(e.value), StorageError)
+    with pytest.raises(OSError) as e:
+        os.stat(gone)
+    print("stat:", repr(e.value), e.value.winerror)
+    assert e.value.winerror in (3, 53, 67) and not really_missing(gone)
+    assert really_missing(str(tmp_path / "없는 파일.mov"))
+    many = [rf"\\localhost\no_such_share_dp\d{i}\{k}.mov" for i in range(5) for k in range(5)]
+    ls = Listing(many)
+    assert all(ls.size(p) is None for p in many) and ls.dead
+
+
+def test_windows_rename_never_overwrites(tmp_path):
+    from drivepull.engine import place_file
+    (tmp_path / "new").write_text("new")
+    (tmp_path / "a.mov").write_text("mine")
+    import drivepull.engine as E
+    real, first = E.unique_path, [1]
+    E.unique_path = lambda p: p if first and not first.clear() else real(p)
+    try:
+        got = place_file(str(tmp_path / "new"), str(tmp_path / "a.mov"))
+    finally:
+        E.unique_path = real
+    assert got.endswith("a (1).mov") and (tmp_path / "a.mov").read_text() == "mine"

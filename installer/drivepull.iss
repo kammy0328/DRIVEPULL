@@ -60,6 +60,35 @@ begin
   Result := ExpandConstant('{param:update|0}') = '1';
 end;
 
+{ 방금 닫은 앱의 프로세스가 아직 끝나지 않았으면 파일을 바꿀 수 없어서 설치가 실패한다. 끝날 때까지 최대 90초 기다린다.
+  (0.17.0 까지는 창을 닫아도 1분 가까이 남아 있을 수 있었음) }
+function InUse(const Path: String): Boolean;
+var
+  S: TFileStream;
+begin
+  Result := False;
+  if FileExists(Path) then
+    try
+      S := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+      S.Free;
+    except
+      Result := True;
+    end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to 360 do
+  begin
+    if not InUse(ExpandConstant('{app}\DRIVEPULL.exe')) then
+      Break;
+    Sleep(250);
+  end;
+end;
+
 { 0.9.0 은 사용자 폴더(AppData)에 설치됐다. 두 개가 같이 남지 않게 먼저 제거한다. 설정과 받은 기록은 그대로 남는다. }
 procedure CurStepChanged(CurStep: TSetupStep);
 var

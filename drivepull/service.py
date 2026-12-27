@@ -11,11 +11,14 @@ from typing import Iterable
 from .auth import GoogleAuth
 from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
 from .disk import is_network_path, shortage
-from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, list_link
+from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, cut_name, list_link
 from .engine import UNFINISHED, DownloadError, DownloadManager, Listing, Task
 from .log import log
 from .store import CopyRegistry, History
 from .watch import Watcher
+
+
+NAS_NAME = 225       # NAS 의 이름 한도 255바이트에서 ".drivepull.json" 과 번호 " (12)" 자리를 뺀 것
 
 
 def underscore(name: str) -> str:
@@ -152,18 +155,21 @@ class Service:
         use_underscore = self.settings.folder_underscore if use_underscore is None else use_underscore
         tasks = []
         used: set[str] = set()
+        files, folders = [], set()
+        fit = (lambda x: cut_name(x, NAS_NAME)) if is_network_path(save_dir) else (lambda x: x)
         for it, rel_dir in selected:
             if it.is_folder or it.unsupported:
                 continue
-            if keep:
-                if use_underscore and rel_dir:
-                    rel_dir = os.path.join(*[underscore(x) for x in rel_dir.split(os.sep)])
-                dest = os.path.join(save_dir, rel_dir, it.name)
-            else:
-                dest = os.path.join(save_dir, it.name)
+            parts = [fit(underscore(x) if use_underscore else x) for x in rel_dir.split(os.sep)] \
+                if keep and rel_dir else []
+            files.append((it, os.path.join(save_dir, *parts, fit(it.name))))
+            for k in range(1, len(parts) + 1):
+                folders.add(os.path.join(save_dir, *parts[:k]).lower())
+        for it, dest in files:
             root_, ext = os.path.splitext(dest)
             n = 1
-            while dest.lower() in used:       # 같은 폴더에 같은 이름이 둘이면 번호를 붙임
+            # 같은 폴더에 같은 이름이 둘이거나 폴더와 이름이 같으면 번호를 붙임 (드라이브에서는 겹쳐도 되지만 PC 에서는 안 됨)
+            while dest.lower() in used or dest.lower() in folders:
                 dest = f"{root_} ({n}){ext}"
                 n += 1
             used.add(dest.lower())

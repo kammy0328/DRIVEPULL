@@ -63,6 +63,18 @@ Start-Sleep 5
 Need ($null -ne (Get-Process DRIVEPULL -ErrorAction SilentlyContinue)) "updated app keeps running"
 StopApp
 
+# 예전 버전(0.17.0 까지)은 창을 닫아도 프로세스가 잠깐 남아 파일을 잡고 있음: 놓을 때까지 기다렸다가 설치해야 함
+Set-Content "$dir\_internal\stale.txt" "x"
+$hold = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile","-Command","`$f=[IO.File]::Open('$exe','Open','Read','Read'); Start-Sleep 25; `$f.Close()"
+Start-Sleep 4
+$began = Get-Date
+Need ((Run $setup @("/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/update=1")) -eq 0) "update waits for the old process"
+$took = ((Get-Date) - $began).TotalSeconds
+Need ($took -gt 12) "it really waited ($([int]$took)s)"
+Need (-not (Test-Path "$dir\_internal\stale.txt")) "files replaced after waiting"
+Need ($null -ne (WaitApp $exe)) "app restarted after waiting"
+StopApp
+
 # 앱 안에서 업데이트 (단일 exe)
 New-Item -ItemType Directory -Force "portable dir" | Out-Null
 Copy-Item dist\DRIVEPULL.exe "portable dir\DRIVEPULL.exe"

@@ -140,7 +140,8 @@ class Watcher:
                 with self.lock:
                     asked = w.uid in self._now
                     self._now.discard(w.uid)
-                if asked or (not w.paused and time.time() - w.last_check >= every):
+                # PC 시계가 뒤로 바뀌어서 지난 확인이 '미래'가 되어도 확인은 계속함
+                if asked or (not w.paused and not 0 <= time.time() - w.last_check < every):
                     self.check(w)
             self._wake.wait(5)
             self._wake.clear()
