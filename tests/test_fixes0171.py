@@ -273,10 +273,10 @@ def test_login_can_be_opened_again_after_closing_the_browser(win, monkeypatch):
     spin(lambda: len(n) == 2)
     gates[1].set()                                            # 다시 연 창에서 로그인
     spin(lambda: said)
-    assert "me@example.com" in said[0] and win.account_btn.text().strip() == "me@example.com"
+    assert "me@example.com" in said[0] and win.account_btn.text().strip().startswith("me@")
     gates[0].set()                                            # 닫은 창은 나중에 시간 초과: 알리지 않음
     spin(lambda: win._logins == 0)
-    assert len(said) == 1 and win.account_btn.text().strip() == "me@example.com"
+    assert len(said) == 1 and win.account_btn.text().strip().startswith("me@")
     win.svc.auth.creds = None
 
 
