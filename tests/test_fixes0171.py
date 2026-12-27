@@ -479,3 +479,41 @@ def test_files_that_fit_are_downloaded_when_space_is_short(tmp_path, monkeypatch
     assert all("공간 부족" in t.error for t in ts if t.status == "error")
     assert not m._space
     m.shutdown()
+
+
+# ---------------------------------------------------------------- 상한 기록
+def test_damaged_records_do_not_keep_the_app_from_starting(tmp_path):
+    """목록·기록·감시 파일에 엉뚱한 값이 하나라도 있으면 그 줄을 그리다가 창이 뜨지 않았음. 멀쩡한 줄은 그대로 살린다."""
+    import json
+
+    from drivepull.store import History
+    from drivepull.watch import Watcher
+    ok = Task(name="a.mov", dest="/x/a.mov", source={"id": "a"}, size=5, status="paused").to_dict()
+    rows = [ok, {**ok, "uid": [1], "size": "큼", "note": None, "status": "이상함"}, {**ok, "source": {"id": ["x"]}},
+            {**ok, "dest": None}, None, 3, {**ok, "uid": "b", "retry_at": float("inf"), "done_bytes": True}]
+    q = tmp_path / "queue.json"
+    q.write_text(json.dumps(rows))
+    m = DownloadManager(S(), lambda t: None, str(q))
+    m.load_queue() if not m.tasks else None
+    assert [t.name for t in m.tasks] == ["a.mov"] * 3 and m.tasks[0].uid == ok["uid"]
+    odd = m.tasks[1]
+    assert isinstance(odd.uid, str) and odd.size is None and odd.note == "" and odd.status == "paused"
+    assert m.tasks[2].retry_at == 0 and m.tasks[2].done_bytes == 0
+    m.shutdown()
+    for text in ("null", "3", "{}", "[", ""):
+        q.write_text(text)
+        m = DownloadManager(S(), lambda t: None, str(q))
+        m.load_queue()
+        assert m.tasks == []
+        m.shutdown()
+
+    h = tmp_path / "history.json"
+    good = {"name": "a", "path": "/x/a", "size": 5, "at": 1700000000, "md5": "", "mod": ""}
+    h.write_text(json.dumps({"a": good, "b": {**good, "size": []}, "c": {**good, "at": "어제"}, "d": None}))
+    assert [k for k, _ in History(h).items()] == ["a"]
+
+    w = tmp_path / "watch.json"
+    good = {"name": "n", "links": [["folder", "id", ""]], "save_dir": "/x", "last_check": 1.0}
+    w.write_text(json.dumps([good, {**good, "save_dir": []}, {**good, "links": [3]}, {**good, "last_check": "x"}, 5]))
+    got = Watcher(None, w, None, None, None, None).watches
+    assert len(got) == 2 and got[1].last_check == 0.0

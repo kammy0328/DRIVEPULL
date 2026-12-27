@@ -24,7 +24,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from .log import log
-from .store import save_json
+from .store import save_json, typed
 
 CHUNK = 1 << 20            # 1 MiB 단위로 읽기
 MIN_SPLIT = 4 << 20        # 구간을 나눌 최소 크기
@@ -524,6 +524,7 @@ STATUS_LABEL = {
 UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "moving", "error", "waiting", "offline")
 AFTER = ("verifying", "moving", "unzipping")   # 다 받은 뒤의 마무리: 다운로드 칸을 차지하지 않음
 PARKED = ("waiting", "offline")      # 정해진 시각에 자동으로 다시 시도하는 상태
+STATUSES = {*UNFINISHED, *AFTER, "done", "skipped", "canceled"}
 LIMIT_WAITS = (10, 30, 60, 120)   # 구글 제한 시 재시도 대기(분)
 
 
@@ -565,7 +566,11 @@ class Task:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Task":
-        t = cls(**{k: d[k] for k in cls.PERSIST if k in d})
+        t = cls(**{k: v for k, v in typed(cls, d).items() if k in cls.PERSIST})
+        if not isinstance(t.source.get("id"), str) or not t.dest:
+            raise TypeError("무엇을 어디에 받는지 알 수 없는 줄")
+        if t.status not in STATUSES:
+            t.status = "paused"
         if t.status == "unzipping":
             # 압축을 푸는 중에 앱이 갑자기 꺼짐: 파일은 다 받은 상태이므로 다시 받지 않고 압축만 다시 풂
             t.status = "done"
@@ -1916,6 +1921,8 @@ class DownloadManager:
                 data = json.load(f)
         except (OSError, ValueError) as e:
             log.warning("이전 다운로드 목록을 읽지 못함: %r", e)
+            return
+        if not isinstance(data, list):
             return
         with self.lock:
             for d in data:

@@ -5,8 +5,9 @@ import json
 import os
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union, get_args, get_origin, get_type_hints
 
 from .log import log
 
@@ -17,6 +18,29 @@ def load_json(path: Path, default):
         return data if isinstance(data, type(default)) else default
     except (OSError, ValueError):
         return default
+
+
+def _fits(v, kind) -> bool:
+    if get_origin(kind) is Union:
+        return any(_fits(v, k) for k in get_args(kind))
+    kind = get_origin(kind) or kind
+    if isinstance(v, bool) or kind is bool:
+        return isinstance(v, bool) and kind is bool
+    if kind is float:
+        return isinstance(v, (int, float)) and abs(v) < 1e15       # NaN, 무한대도 여기서 걸러짐
+    if kind is int:
+        return isinstance(v, int) and abs(v) < 1 << 62
+    return isinstance(v, kind)
+
+
+_hints = lru_cache(maxsize=None)(get_type_hints)
+
+
+def typed(cls, d) -> dict:
+    """저장된 값에서 cls(dataclass) 에 맞는 것만. 파일이 상해서 엉뚱한 값이 하나 들어 있으면
+    그 줄을 그리다가 앱이 켜지지도 않는다. 빠진 값은 기본값을 쓰고, 꼭 필요한 값이 빠지면 만들 때 TypeError 가 난다."""
+    kinds = _hints(cls)
+    return {k: v for k, v in d.items() if k in kinds and _fits(v, kinds[k])} if isinstance(d, dict) else {}
 
 
 _file_locks: dict[str, threading.Lock] = {}
@@ -81,10 +105,15 @@ class History:
     def __init__(self, path: Path):
         self.path = path
         self.lock = threading.RLock()
-        self.data: dict[str, dict] = load_json(path, {})
+        self.data: dict[str, dict] = {k: v for k, v in load_json(path, {}).items() if self._good(v)}
         self.version = 0            # 바뀔 때마다 증가 (UI 갱신용)
         self._touched: set[str] = set()     # 지난번 take_changed() 뒤로 바뀐 파일 ID
         self._timer: Optional[threading.Timer] = None
+
+    @staticmethod
+    def _good(v) -> bool:
+        return (isinstance(v, dict) and _fits(v.get("size"), Optional[int]) and _fits(v.get("at", 0), float)
+                and all(isinstance(v.get(k, ""), str) for k in ("md5", "mod", "name", "path")))
 
     def record(self, t) -> None:
         fid = t.source.get("copied_from") or t.source.get("id")
@@ -147,7 +176,7 @@ class CopyRegistry:
     def __init__(self, path: Path):
         self.path = path
         self.lock = threading.Lock()
-        self.data: dict[str, dict] = load_json(path, {})
+        self.data: dict[str, dict] = {k: v for k, v in load_json(path, {}).items() if isinstance(v, dict)}
 
     def add(self, fid: str, name: str, account: str) -> None:
         with self.lock:
