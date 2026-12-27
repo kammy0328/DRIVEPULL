@@ -192,15 +192,22 @@ def swap(exe: str, new: str) -> None:
     """실행 중인 exe 는 지울 수 없지만 이름은 바꿀 수 있다. 실패하면 원래대로 되돌린다."""
     import shutil
     staged = exe + ".new"
-    shutil.copyfile(new, staged)          # 다른 드라이브일 수 있어서 먼저 옆에 복사
     old = exe + OLD_SUFFIX
-    if os.path.exists(old):
-        os.remove(old)
-    os.rename(exe, old)
     try:
-        os.rename(staged, exe)
+        shutil.copyfile(new, staged)      # 다른 드라이브일 수 있어서 먼저 옆에 복사
+        if os.path.exists(old):
+            os.remove(old)
+        os.rename(exe, old)
+        try:
+            os.rename(staged, exe)
+        except OSError:
+            os.rename(old, exe)
+            raise
     except OSError:
-        os.rename(old, exe)
+        try:
+            os.remove(staged)             # 디스크가 가득 차는 등 실패하면 만들다 만 사본을 남기지 않음
+        except OSError:
+            pass
         raise
 
 

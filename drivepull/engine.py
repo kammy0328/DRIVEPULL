@@ -24,7 +24,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from .log import log
-from .store import save_json
+from .store import save_json, typed
 
 CHUNK = 1 << 20            # 1 MiB 단위로 읽기
 MIN_SPLIT = 4 << 20        # 구간을 나눌 최소 크기
@@ -61,6 +61,7 @@ class NetworkError(DownloadError):
 
 class StorageError(DownloadError):
     """저장 위치(NAS, 외장 디스크)에 잠깐 닿지 않음. 받은 부분은 두고 다시 연결되면 자동으로 이어받는다."""
+    vague = False       # 끊긴 것 같지만 확실하지 않음
 
 
 class NoRange(DownloadError):
@@ -86,18 +87,36 @@ _HARD_ERRNO = (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENAMETOOLONG, errno
                errno.EEXIST, errno.EINVAL, errno.ELOOP)
 
 
-def storage_error(e: OSError, doing: str = "저장 위치에 쓸 수 없습니다") -> DownloadError:
-    """파일을 읽고 쓰다 난 오류를 구분한다: 기다리면 되는 것(NAS 연결 끊김 등)은 StorageError, 아니면 DownloadError."""
+def storage_error(e: OSError, doing: str = "저장 위치에 쓸 수 없습니다", opened: bool = False) -> DownloadError:
+    """파일을 읽고 쓰다 난 오류를 구분한다: 기다리면 되는 것(NAS 연결 끊김 등)은 StorageError, 아니면 DownloadError.
+    opened: 이미 열어 둔 파일에 쓰다가 난 오류."""
     win = getattr(e, "winerror", None)
     if win in _FULL_WIN or e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
         return DownloadError("디스크 공간이 부족합니다")
     if win == 223 or e.errno == errno.EFBIG:
         return DownloadError("이 드라이브에는 이렇게 큰 파일을 저장할 수 없습니다 (FAT32 는 파일 하나에 4GB 까지)")
-    # Windows 는 모르는 오류 번호를 EINVAL 로 바꿔서 알려주므로, Windows 오류 번호가 있으면 그것만 본다
-    hard = win in _HARD_WIN if win is not None else e.errno in _HARD_ERRNO
+    # Windows 오류 번호가 있으면 그것만 본다. 파일을 열거나 쓸 때는 번호 없이 오는데, 그때는 NAS 끊김(59, 64, 1231 등)이
+    # 모두 EINVAL(잘못된 인수)로, 장치가 준비 안 됨(21)은 EACCES(권한 없음)로 바뀌어서 온다. 열려 있던 파일에 쓰다가
+    # 갑자기 권한이 없어지거나 이름이 잘못될 수는 없으므로 끊긴 것으로 보고, 계속되면 그때 오류로 바꾼다 (vague).
+    vague = win is None and (opened or e.errno == errno.EINVAL)
+    hard = win in _HARD_WIN if win is not None else e.errno in _HARD_ERRNO and not vague
     if hard:
         return DownloadError(f"{doing}: {e}")
-    return StorageError(f"저장 위치에 닿지 않습니다: {e}")
+    err = StorageError(f"저장 위치에 닿지 않습니다: {e}")
+    err.vague = vague
+    return err
+
+
+def really_missing(path: str) -> bool:
+    """파일이 정말 없는지. Windows 는 NAS 가 끊겨 있어도 "파일 없음"이라고 알려주므로 Windows 오류 번호로 구분한다
+    (2 = 폴더는 있는데 파일이 없음, 3·53·67 = 경로에 닿지 않음)."""
+    try:
+        os.stat(fs_path(path))
+    except FileNotFoundError as e:
+        return getattr(e, "winerror", None) in (None, 2)
+    except OSError:
+        pass
+    return False
 
 
 def is_network_error(e: BaseException) -> bool:
@@ -236,9 +255,10 @@ class RateLimiter:
 class _WriteFailed(Exception):
     """받은 데이터를 파일에 쓰다가 난 오류 (네트워크 쪽 오류와 구분하려고 감싼다)."""
 
-    def __init__(self, err: OSError):
+    def __init__(self, err: OSError, opened: bool = True):
         super().__init__(str(err))
         self.err = err
+        self.opened = opened
 
 
 class TransientError(Exception):
@@ -437,6 +457,26 @@ def human_size(n) -> str:
     return ""
 
 
+def _move_new(src: str, dst: str) -> None:
+    """이름을 바꾸되, 그 이름의 파일이 이미 있으면 덮어쓰지 않고 FileExistsError. (Windows 의 rename 이 원래 그렇게 동작함)"""
+    if sys.platform != "win32" and os.path.exists(dst):
+        raise FileExistsError(errno.EEXIST, "이미 있음", dst)
+    os.rename(src, dst)
+
+
+def place_file(src: str, dest: str) -> str:
+    """다 받은 파일을 제자리에 놓고 그 경로를 돌려준다. 같은 이름이 있으면 번호를 붙이고, 있던 파일은 절대 덮어쓰지 않는다
+    (NAS 가 끊긴 순간에 확인하면 "없음"으로 보여서, 확인만 믿으면 덮어쓸 수 있음)."""
+    for _ in range(100):
+        to = unique_path(dest)
+        try:
+            replace_file(src, to, _move_new)
+            return to
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "저장할 이름을 정하지 못함", dest)
+
+
 def unique_path(path: str) -> str:
     if not os.path.exists(fs_path(path)):
         return path
@@ -484,6 +524,7 @@ STATUS_LABEL = {
 UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "moving", "error", "waiting", "offline")
 AFTER = ("verifying", "moving", "unzipping")   # 다 받은 뒤의 마무리: 다운로드 칸을 차지하지 않음
 PARKED = ("waiting", "offline")      # 정해진 시각에 자동으로 다시 시도하는 상태
+STATUSES = {*UNFINISHED, *AFTER, "done", "skipped", "canceled"}
 LIMIT_WAITS = (10, 30, 60, 120)   # 구글 제한 시 재시도 대기(분)
 
 
@@ -525,7 +566,11 @@ class Task:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Task":
-        t = cls(**{k: d[k] for k in cls.PERSIST if k in d})
+        t = cls(**{k: v for k, v in typed(cls, d).items() if k in cls.PERSIST})
+        if not isinstance(t.source.get("id"), str) or not t.dest:
+            raise TypeError("무엇을 어디에 받는지 알 수 없는 줄")
+        if t.status not in STATUSES:
+            t.status = "paused"
         if t.status == "unzipping":
             # 압축을 푸는 중에 앱이 갑자기 꺼짐: 파일은 다 받은 상태이므로 다시 받지 않고 압축만 다시 풂
             t.status = "done"
@@ -645,8 +690,12 @@ class SegmentedDownload:
             with open(fs_path(self.task.state_path), "r", encoding="utf-8") as f:
                 self._had_state = True
                 st = json.load(f)
-        except (FileNotFoundError, ValueError):
+        except ValueError:
             return False
+        except FileNotFoundError as e:
+            if really_missing(self.task.state_path):
+                return False
+            raise StorageError(f"저장 위치에 닿지 않습니다: {e}")
         except OSError as e:
             # 잠깐 못 읽는 것일 수 있다 (NAS 가 막 다시 붙는 중). 받은 부분을 버리고 처음부터 받지 않도록 다시 시도하게 함
             raise storage_error(e, "받던 파일의 기록을 읽을 수 없습니다")
@@ -665,8 +714,10 @@ class SegmentedDownload:
         try:
             if os.path.getsize(fs_path(self.task.part_path)) != size:
                 return False
-        except FileNotFoundError:
-            return False
+        except FileNotFoundError as e:
+            if really_missing(self.task.part_path):
+                return False
+            raise StorageError(f"저장 위치에 닿지 않습니다: {e}")
         except OSError as e:
             raise storage_error(e, "받던 파일을 읽을 수 없습니다")
         try:
@@ -700,7 +751,7 @@ class SegmentedDownload:
                 os.fsync(self._sync_fh.fileno())     # 여기까지 받은 건 NAS 에 확실히 적힘
             except OSError as e:
                 self.lost = True
-                self._fail(storage_error(e))
+                self._fail(storage_error(e, opened=True))
                 return
             self._sync_cost = time.monotonic() - began
             self.syncs += 1
@@ -855,7 +906,7 @@ class SegmentedDownload:
                     # 저장 오류: 같은 파일 핸들로 다시 써 봐야 소용없다 (NAS 가 끊기면 핸들이 죽음).
                     # 공간 부족 같은 건 바로 오류, 연결 끊김 같은 건 잠시 뒤 파일을 다시 열어 이어받는다.
                     self.lost = True
-                    self._fail(storage_error(w.err))
+                    self._fail(storage_error(w.err, opened=True))
                     return False
                 except (TransientError, requests.RequestException, OSError) as e:
                     if getattr(e, "throttle", False):
@@ -977,7 +1028,7 @@ class SegmentedDownload:
                     try:
                         fh = open(fs_path(t.part_path), "wb")
                     except OSError as e:
-                        raise _WriteFailed(e)
+                        raise _WriteFailed(e, opened=False)
                     with fh:
                         mark = time.perf_counter()
                         for chunk in resp.iter_content(CHUNK):
@@ -1010,7 +1061,7 @@ class SegmentedDownload:
                     raise TransientError(f"받은 크기가 다름 ({self._single_done}/{size})")
                 reuse = True
             except _WriteFailed as w:
-                raise storage_error(w.err)      # 저장 쪽 오류: 공간 부족이면 오류, NAS 끊김이면 기다렸다가 다시
+                raise storage_error(w.err, opened=w.opened)      # 저장 쪽 오류: 공간 부족이면 오류, NAS 끊김이면 기다렸다가 다시
             except SourceChanged:
                 raise
             except (TransientError, requests.RequestException, OSError) as e:
@@ -1309,8 +1360,8 @@ class SegmentedDownload:
         check = bool(t.md5 and t.source.get("verify", True))
         if t.stage:
             # 임시 폴더에 다 받음: 저장 위치로 옮기면서 검사값도 같이 계산 (파일을 한 번만 읽음)
-            dest = unique_path(t.dest)
-            if not self._move(dest, check):
+            dest = self._move(unique_path(t.dest), check)
+            if not dest:
                 return False
         else:
             if check:
@@ -1318,7 +1369,10 @@ class SegmentedDownload:
                     self.status_cb("verifying")
                     self.manager_wake()
                     t.verify_bytes = 0
-                    got = md5_file(t.part_path, progress=lambda n: setattr(t, "verify_bytes", n), stop=self.stop)
+                    try:
+                        got = md5_file(t.part_path, progress=lambda n: setattr(t, "verify_bytes", n), stop=self.stop)
+                    except OSError as e:
+                        raise storage_error(e, opened=True)
                 else:
                     got = have_md5
                 if got is None:
@@ -1333,11 +1387,9 @@ class SegmentedDownload:
                         _set_sparse(f, False)
                 except OSError:
                     pass
-            if self.sync or (t.size or 0) > SMALL_FILE:
-                with open(fs_path(t.part_path), "r+b") as f:
-                    os.fsync(f.fileno())        # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인
-            dest = unique_path(t.dest)
-            replace_file(t.part_path, dest)
+            with open(fs_path(t.part_path), "r+b") as f:
+                os.fsync(f.fileno())        # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인 (작은 파일도: 1~몇 ms)
+            dest = place_file(t.part_path, t.dest)
         if dest != t.dest:
             t.note = f"같은 이름이 있어 {os.path.basename(dest)} 로 저장"
             t.dest = dest
@@ -1357,8 +1409,8 @@ class SegmentedDownload:
             pass
         self._clear_state()
 
-    def _move(self, dest: str, check: bool) -> bool:
-        """임시 폴더의 파일을 저장 위치로 옮긴다. 멈추면 False (임시 폴더의 파일은 그대로라 다시 하면 옮기기만 다시 함)."""
+    def _move(self, dest: str, check: bool) -> str:
+        """임시 폴더의 파일을 저장 위치로 옮기고 그 경로를 돌려준다. 멈추면 "" (임시 폴더의 파일은 그대로라 다시 하면 옮기기만 다시 함)."""
         t = self.task
         self.status_cb("moving")
         self.manager_wake()
@@ -1384,22 +1436,31 @@ class SegmentedDownload:
                         break
                     if h is not None:
                         h.update(b)
-                    out.write(b)
+                    try:
+                        out.write(b)
+                    except OSError as e:
+                        raise _WriteFailed(e)
                     t.verify_bytes += len(b)
                     self.moved += len(b)
                 if not stopped:
-                    out.flush()
-                    os.fsync(out.fileno())      # 임시 폴더의 원본을 지우기 전에 저장 위치에 끝까지 적혔는지 확인
+                    try:
+                        out.flush()
+                        os.fsync(out.fileno())  # 임시 폴더의 원본을 지우기 전에 저장 위치에 끝까지 적혔는지 확인
+                    except OSError as e:
+                        raise _WriteFailed(e)
             if stopped:
                 drop_tmp()
-                return False
+                return ""
             if os.path.getsize(fs_path(tmp)) != os.path.getsize(fs_path(t.part_path)):
                 raise OSError("옮긴 파일의 크기가 다름")
             if h is not None and h.hexdigest().lower() != t.md5.lower():
                 drop_tmp()
                 self._reset()
                 raise Corrupt("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
-            replace_file(tmp, dest)
+            dest = place_file(tmp, dest)
+        except _WriteFailed as w:
+            drop_tmp()
+            raise storage_error(w.err, opened=True)
         except OSError as e:
             drop_tmp()
             err = storage_error(e)
@@ -1411,7 +1472,7 @@ class SegmentedDownload:
             os.remove(fs_path(t.part_path))
         except OSError:
             pass
-        return True
+        return dest
 
 
 class _Job:
@@ -1443,6 +1504,10 @@ class Listing:
         self.one: dict[str, Optional[int]] = {}
         self.dead: set[str] = set()         # 닿지 않는 드라이브
 
+    def _gone(self, e: OSError, drive: str) -> None:
+        if getattr(e, "winerror", None) in (53, 67):      # 폴더가 없는 게 아니라 NAS 에 닿지 않음
+            self.dead.add(drive)
+
     def size(self, path: str) -> Optional[int]:
         """그 경로에 있는 파일의 크기. 없거나 알 수 없으면 None."""
         folder, name = os.path.split(path)
@@ -1454,8 +1519,8 @@ class Listing:
                 self.one[path] = None
                 try:
                     self.one[path] = os.path.getsize(fs_path(path))
-                except (FileNotFoundError, NotADirectoryError):
-                    pass
+                except (FileNotFoundError, NotADirectoryError) as e:
+                    self._gone(e, drive)
                 except OSError:
                     self.dead.add(drive)
             return self.one[path]
@@ -1468,8 +1533,8 @@ class Listing:
                             got[os.path.normcase(e.name)] = e.stat().st_size
                         except OSError:
                             continue
-            except (FileNotFoundError, NotADirectoryError):
-                pass
+            except (FileNotFoundError, NotADirectoryError) as e:
+                self._gone(e, drive)
             except OSError:
                 self.dead.add(drive)
             self.dirs[folder] = got
@@ -1490,6 +1555,8 @@ class DownloadManager:
         self.tasks: list[Task] = []
         self.lock = threading.RLock()
         self._running: dict[str, tuple[threading.Thread, threading.Event, list]] = {}
+        self._space: dict[str, tuple[int, bool]] = {}      # 공간을 확인한 순서와, 자리를 받았는지
+        self._space_turn = 0
         self._want: dict[str, str] = {}
         self.learned: int | None = None   # 자동 조절로 찾은 연결 수 (다음 파일 시작값)
         self.hold = False                 # True 인 동안은 새로 시작하지 않음 (앱 시작 직후 로그인 확인 전)
@@ -1710,9 +1777,37 @@ class DownloadManager:
 
     def _space_check(self, t: Task) -> None:
         """시작하기 전에 공간 확인: 지금 받고 있는 다른 파일이 더 쓸 공간까지 합쳐서 본다."""
-        from .disk import human, shortage
         with self.lock:
-            others = [x for u in self._running if u != t.uid and (x := self.get(u))]
+            self._space_turn += 1
+            turn = self._space_turn
+            self._space[t.uid] = (turn, False)
+        try:
+            while True:
+                with self.lock:
+                    # 같이 시작한 파일은 먼저 온 순서대로 자리를 준다. 서로의 자리까지 다 합쳐서 보면
+                    # 몇 개는 받을 수 있는데도 전부 '공간 부족'이 된다.
+                    ahead, unsure = [], False
+                    for u, x in self._pick(self._running).items():
+                        n, ok = self._space.get(u, (turn, x.status in AFTER))     # 아직 확인 전인 파일은 내 뒤
+                        if u != t.uid and (ok or n < turn):
+                            ahead.append(x)
+                            unsure = unsure or not ok
+                try:
+                    self._space_for(t, ahead)
+                    break
+                except DownloadError:
+                    if not unsure:
+                        raise
+                time.sleep(0.05)      # 앞 파일이 자리가 없어서 빠질 수도 있음: 정해지면 다시 확인
+        except BaseException:
+            with self.lock:
+                self._space.pop(t.uid, None)
+            raise
+        with self.lock:
+            self._space[t.uid] = (turn, True)
+
+    def _space_for(self, t: Task, others: list[Task]) -> None:
+        from .disk import human, shortage
         short = shortage([t], others)
         if short and t.stage and not os.path.exists(fs_path(t.part_path)):
             # 임시 폴더 쪽이 모자랄 수 있음: 저장 위치에 바로 받는 걸로 바꿔서 다시 확인
@@ -1826,6 +1921,8 @@ class DownloadManager:
                 data = json.load(f)
         except (OSError, ValueError) as e:
             log.warning("이전 다운로드 목록을 읽지 못함: %r", e)
+            return
+        if not isinstance(data, list):
             return
         with self.lock:
             for d in data:
@@ -2073,12 +2170,17 @@ class DownloadManager:
                 err = storage_error(e)      # 폴더 만들기, 파일 잡기, 이름 바꾸기 등에서 난 저장 오류
             if dl is not None and dl.size is not None:
                 t.done_bytes = dl.done_bytes()
+            if getattr(err, "vague", False) and t.net_hits >= 4 and t.done_bytes <= t.net_mark \
+                    and os.path.isdir(fs_path(os.path.dirname(t.dest))):
+                # 저장 위치는 멀쩡히 보이는데 같은 오류가 계속됨: 끊긴 게 아니므로 기다려도 소용없음
+                err = DownloadError(str(err).replace("저장 위치에 닿지 않습니다", "저장 위치에 쓸 수 없습니다"))
         finally:
             took = max(0.001, time.monotonic() - began)
             with self.lock:
                 want = self._want.pop(t.uid, None)
                 halted = want in ("pause", "resume") and stop.is_set()
                 self._running.pop(t.uid, None)
+                self._space.pop(t.uid, None)
                 self._small.discard(t.uid)
                 t.speed = 0.0
                 t.connections = 0
@@ -2210,7 +2312,9 @@ class DownloadManager:
             t.unzip_todo = False
             t.unzipped = res.path
             note = f"압축 풂: 파일 {res.files:,}개 → {os.path.basename(res.path)}"
-            if delete and not res.names_ok:
+            if delete and not res.whole:
+                note += " · zip 의 목록이 상해서 빠진 파일이 있을 수 있어 zip 파일은 남겨둠"
+            elif delete and not res.names_ok:
                 note += " · 파일 이름 글자가 깨졌을 수 있어 zip 파일은 남겨둠"
             elif delete:
                 try:

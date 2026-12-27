@@ -42,6 +42,7 @@ class Result:
     size: int
     checked: bool       # 푼 파일을 디스크에서 다시 읽어 zip 과 같은지 확인했는지
     names_ok: bool = True   # 파일 이름을 제대로 읽었는지 (글자 방식을 알 수 없으면 False: 이름이 깨졌을 수 있음)
+    whole: bool = True      # zip 안의 것을 빠짐없이 풀었는지 (zip 의 목록이 상해서 빠진 파일이 있을 수 있으면 False)
 
 
 def is_zip(path: str) -> bool:
@@ -99,6 +100,16 @@ def _parts(info: zipfile.ZipInfo, enc: str) -> list[str]:
     return out
 
 
+def _folders(infos: list[zipfile.ZipInfo], enc: str) -> set[str]:
+    """zip 안의 모든 폴더 경로 (소문자). 같은 이름의 파일이 있으면 파일 쪽에 번호를 붙이려고."""
+    out: set[str] = set()
+    for info in infos:
+        parts = _parts(info, enc)
+        for n in range(1, len(parts) + (1 if info.is_dir() else 0)):
+            out.add("/".join(parts[:n]).lower())
+    return out
+
+
 def _read_member(zf: zipfile.ZipFile, path: str, info: zipfile.ZipInfo) -> Iterator[bytes]:
     """zip 안의 파일 하나를 조각조각 풀어서 내놓는다. 손상됐으면 UnzipError."""
     if info.compress_type != DEFLATE64:
@@ -109,10 +120,12 @@ def _read_member(zf: zipfile.ZipFile, path: str, info: zipfile.ZipInfo) -> Itera
                     if not b:
                         return
                     yield b
-        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
-            raise UnzipError(f"zip 안의 파일이 손상됨: {info.filename} ({e})")
         except NotImplementedError as e:
             raise UnzipError(f"이 앱에서 풀 수 없는 압축 방식: {e}")
+        except Exception as e:  # noqa: BLE001  압축 방식마다 손상됐을 때 내는 오류가 다름 (zlib, lzma, bz2, 이름 글자...)
+            if isinstance(e, OSError) and e.errno:
+                raise               # 디스크·NAS 를 읽지 못함
+            raise UnzipError(f"zip 안의 파일이 손상됨: {info.filename} ({e})")
     else:
         lib = _inflate64()
         if lib is None:
@@ -143,6 +156,22 @@ def _read_member(zf: zipfile.ZipFile, path: str, info: zipfile.ZipInfo) -> Itera
                 raise UnzipError(f"zip 안의 파일이 손상됨: {info.filename} ({e})")
         if got != info.file_size or crc != info.CRC:
             raise UnzipError(f"zip 안의 파일이 손상됨: {info.filename}")
+
+
+def _listed(path: str) -> Optional[int]:
+    """zip 끝부분에 적힌 "안에 든 항목 수". 알 수 없으면 None."""
+    try:
+        with open(fs_path(path), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65557))
+            tail = f.read()
+    except OSError:
+        return None
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0 or len(tail) < i + 22:
+        return None
+    n = struct.unpack("<H", tail[i + 10:i + 12])[0]
+    return None if n == 0xFFFF else n        # 65535 는 "다른 곳에 적음" (zip64)
 
 
 def _unique(path: str) -> str:
@@ -176,21 +205,26 @@ def extract(zip_path: str, stop: threading.Event | None = None,
     stem = os.path.splitext(os.path.basename(zip_path))[0].rstrip(". ") or "zip"
     try:
         zf = zipfile.ZipFile(fs_path(zip_path))
-    except (zipfile.BadZipFile, EOFError) as e:
-        raise UnzipError(f"zip 파일이 아니거나 손상됨 ({e})")
     except OSError as e:
         raise UnzipError(f"zip 파일을 열 수 없음 ({e})")
+    except Exception as e:  # noqa: BLE001  손상된 자리에 따라 여러 종류의 오류가 남
+        raise UnzipError(f"zip 파일이 아니거나 손상됨 ({e})")
     tmp = os.path.join(parent, stem + TMP_SUFFIX)
     try:
         infos = zf.infolist()
+        count = _listed(zip_path)
+        complete = count is None or count == len(infos) % 65536    # 목록이 상하면 일부 파일이 아예 안 보일 수 있음
         enc = _guess_encoding(infos)
+        folders = _folders(infos, enc)
         plan: list[tuple[zipfile.ZipInfo, list[str]]] = []
         dirs: list[list[str]] = []
         seen: set[str] = set()
         lib64 = None
         for info in infos:
             parts = _parts(info, enc)
-            if not parts or parts[0] in SKIP_DIRS or parts[-1] in SKIP_FILES:
+            if not parts and not info.is_dir() and info.file_size:
+                complete = False        # 이름이 없는 파일 (풀 수 없음)
+            if not parts or (parts[0] in SKIP_DIRS and (len(parts) > 1 or info.is_dir())) or parts[-1] in SKIP_FILES:
                 continue
             if info.is_dir():
                 dirs.append(parts)
@@ -206,10 +240,10 @@ def extract(zip_path: str, stop: threading.Event | None = None,
                 raise UnzipError(f"이 앱에서 풀 수 없는 압축 방식 ({info.compress_type})")
             # 이름을 고치고 나서 겹치는 경우 (대소문자만 다른 이름 등) 번호를 붙임
             key = "/".join(parts).lower()
-            if key in seen:
+            if key in seen or key in folders:       # 같은 이름의 파일이나 폴더가 이미 있음
                 root, ext = os.path.splitext(parts[-1])
                 i = 1
-                while "/".join(parts[:-1] + [f"{root} ({i}){ext}"]).lower() in seen:
+                while (k := "/".join(parts[:-1] + [f"{root} ({i}){ext}"]).lower()) in seen or k in folders:
                     i += 1
                 parts = parts[:-1] + [f"{root} ({i}){ext}"]
                 key = "/".join(parts).lower()
@@ -297,7 +331,7 @@ def extract(zip_path: str, stop: threading.Event | None = None,
                 raise UnzipError(f"저장 위치에 쓸 수 없음 ({e})")
             raise
         odd = enc == "cp437" and any((r := _raw_name(i)) is not None and any(b > 127 for b in r) for i, _ in plan)
-        return Result(final, len(plan), total, check, not odd)
+        return Result(final, len(plan), total, check, not odd, complete)
     finally:
         zf.close()
 

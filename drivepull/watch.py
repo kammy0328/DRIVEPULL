@@ -4,14 +4,14 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from .drive import DriveItem, DriveLink, probe_public_sizes, walk_with_paths
 from .engine import UNFINISHED
 from .log import log
-from .store import item_signature, load_json, same_file, save_json
+from .store import item_signature, load_json, same_file, save_json, typed
 
 BLOCKED_RETRY = 6 * 3600     # 다운로드가 막힌 파일은 6시간마다만 다시 확인
 
@@ -53,11 +53,15 @@ class Watcher:
         self.on_new: Callable[[Watch, list], None] = lambda w, names: None
         self.lock = threading.RLock()
         self.watches: list[Watch] = []
-        names = {f.name for f in fields(Watch)}
         for d in load_json(path, []):
             try:
-                self.watches.append(Watch(**{k: v for k, v in d.items() if k in names}))
-            except (TypeError, AttributeError):
+                w = Watch(**typed(Watch, d))
+                w.links = [[str(x or "") for x in lk] for lk in w.links if isinstance(lk, list) and len(lk) == 3]
+                w.known = {k: v for k, v in w.known.items() if isinstance(v, dict)}
+                w.blocked = {k: v for k, v in w.blocked.items() if isinstance(v, (int, float))}
+                if w.links and w.save_dir:
+                    self.watches.append(w)
+            except TypeError:
                 continue
         self._skipped = ""                # 이번 확인에서 읽지 못한 폴더 안내
         self.checking: set[str] = set()
@@ -140,7 +144,8 @@ class Watcher:
                 with self.lock:
                     asked = w.uid in self._now
                     self._now.discard(w.uid)
-                if asked or (not w.paused and time.time() - w.last_check >= every):
+                # PC 시계가 뒤로 바뀌어서 지난 확인이 '미래'가 되어도 확인은 계속함
+                if asked or (not w.paused and not 0 <= time.time() - w.last_check < every):
                     self.check(w)
             self._wake.wait(5)
             self._wake.clear()

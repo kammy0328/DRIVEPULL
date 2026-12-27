@@ -34,7 +34,8 @@ from .taskbar import Taskbar
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
 from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, NumDelegate,
-                      ProgressDelegate, Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key, reveal)
+                      ProgressDelegate, Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key,
+                      reveal, safe_lt)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
@@ -64,6 +65,7 @@ class FileItem(QTreeWidgetItem):
                 return
         super().setData(col, role, value)
 
+    @safe_lt
     def __lt__(self, other):
         tw = self.treeWidget()
         desc = tw.header().sortIndicatorOrder() == Qt.DescendingOrder if tw else False
@@ -80,6 +82,7 @@ class FileItem(QTreeWidgetItem):
 
 
 class DlItem(QTreeWidgetItem):
+    @safe_lt
     def __lt__(self, other):
         tw = self.treeWidget()
         col = tw.sortColumn() if tw else 0
@@ -132,6 +135,7 @@ class MainWindow(QMainWindow):
         self._prev_text = ""
         self._dl_reorder = False
         self._expired_told = False
+        self._logins = 0            # 브라우저에서 기다리고 있는 로그인 수
         self._after_login: list[str] = []      # 로그인이 만료돼서 이어받지 못한 파일: 다시 로그인하면 이어받음
         from PySide6.QtWidgets import QApplication as _App
         _App.instance().commitDataRequest.connect(self._session_ending)
@@ -408,6 +412,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction("목록에서 지우기", lambda: self._forget_link(url))
         m.exec(w.mapToGlobal(pos))
+        m.deleteLater()
 
     def _focus_search(self):
         i = self.pages.currentIndex()
@@ -908,6 +913,7 @@ class MainWindow(QMainWindow):
             m.addSeparator()
             out = m.addAction("로그아웃")
             act = m.exec(self.account_btn.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+            m.deleteLater()
             if act == out:
                 a.logout()
                 self._update_account()
@@ -928,22 +934,28 @@ class MainWindow(QMainWindow):
             except Exception as e:  # noqa: BLE001
                 QMessageBox.warning(self, "불러오기 실패", str(e))
                 return
-        self.account_btn.setEnabled(False)
+        # 기다리는 동안에도 다시 누를 수 있게 둔다: 브라우저 창을 닫아 버렸으면 새로 열 수 있어야 함
+        self._logins += 1
         self.account_btn.setText("브라우저에서 로그인")
+        self.account_btn.setToolTip("브라우저에서 로그인을 마쳐 주세요. 창을 닫았으면 여기를 다시 누르세요.")
         self.login_spin.start()
 
         def run():
+            from ..auth import login_message
             try:
                 a.login()
                 self.bridge.login_done.emit("")
             except Exception as e:  # noqa: BLE001
-                self.bridge.login_done.emit(str(e) or e.__class__.__name__)
+                log.warning("로그인 실패: %r", e)
+                self.bridge.login_done.emit(login_message(e))
 
         threading.Thread(target=run, daemon=True).start()
 
     def _on_login_done(self, err: str):
+        self._logins = max(0, self._logins - 1)
+        if err and (self._logins or self.svc.auth.logged_in and not self.svc.auth.expired):
+            return              # 다시 열어서 진행 중이거나 이미 로그인했음: 먼저 닫은 창의 시간 초과는 알릴 필요 없음
         self.login_spin.stop()
-        self.account_btn.setEnabled(True)
         self._update_account()
         if err:
             self._toast(f"로그인 실패: {err}", error=True)
@@ -1131,10 +1143,12 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _set_dates(q: QTreeWidgetItem, it: DriveItem):
+        muted = QColor(style.MUTED)
         for col, iso in ((4, it.modified), (5, it.uploaded)):
-            q.setText(col, fmt_when(iso))
-            q.setToolTip(col, fmt_when(iso, full=True))
-            q.setForeground(col, QColor(style.MUTED))
+            if iso:
+                q.setText(col, fmt_when(iso))
+                q.setToolTip(col, fmt_when(iso, full=True))
+            q.setForeground(col, muted)
 
     def _mark_blocked(self, q: QTreeWidgetItem):
         """소유자가 다운로드를 막은 파일: 표시하고 선택 해제 (받으려 해도 실패하므로)."""
@@ -1300,6 +1314,7 @@ class MainWindow(QMainWindow):
             a_play = QAction("재생 (미리보기)", m)
             m.insertAction(m.actions()[0], a_play)
         act = m.exec(self.tree.viewport().mapToGlobal(pos))
+        m.deleteLater()
         if act in (a1, a2):
             for q in items:
                 if q.flags() & Qt.ItemIsUserCheckable:
@@ -1843,6 +1858,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         a_rm = m.addAction("목록에서 삭제")
         act = m.exec(self.dl.viewport().mapToGlobal(pos))
+        m.deleteLater()
         mgr = self.svc.manager
         if act == a_first:
             mgr.prioritize(uids)

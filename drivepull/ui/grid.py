@@ -64,16 +64,17 @@ def fmt_when(iso: str, full: bool = False) -> str:
     if not iso:
         return ""
     try:
-        if len(iso) == 10:
-            d, clock = datetime.strptime(iso, "%Y-%m-%d"), ""
-        else:
-            d = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
-            clock = d.strftime(" %H:%M")
-    except ValueError:
+        d = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        clock = ""
+        if len(iso) != 10:
+            d = d.astimezone()
+            clock = f" {d.hour:02d}:{d.minute:02d}"
+    except (ValueError, OSError, OverflowError):
         return ""
     if full:
-        return d.strftime("%Y-%m-%d") + clock
-    return d.strftime("%m-%d") + clock if d.year == datetime.now().year else d.strftime("%Y-%m-%d")
+        return f"{d.year}-{d.month:02d}-{d.day:02d}{clock}"
+    return f"{d.month:02d}-{d.day:02d}{clock}" if d.year == time.localtime().tm_year \
+        else f"{d.year}-{d.month:02d}-{d.day:02d}"
 
 
 def sort_value(it, key: str):

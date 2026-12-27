@@ -1,6 +1,4 @@
-import sys
-
-from drivepull.app import main
+from drivepull.app import run
 
 if __name__ == "__main__":
-    sys.exit(main())
+    run()
