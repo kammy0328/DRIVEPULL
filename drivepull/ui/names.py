@@ -14,11 +14,12 @@ TW, TH = 60, 34          # 16:9
 
 
 def states() -> dict:
-    return {"received": ("받음", style.OK), "changed": ("변경됨", style.WARN), "blocked": ("막힘", style.ERR)}
+    return {"received": ("받음", style.OK), "changed": ("변경됨", style.WARN), "blocked": ("막힘", style.ERR),
+            "failed": ("읽지 못함", style.ERR)}
 
 
 def state_of(it) -> str:
-    return "blocked" if it.blocked else it.received
+    return "failed" if it.failed else "blocked" if it.blocked else it.received
 
 
 class NameDelegate(QStyledItemDelegate):
@@ -98,7 +99,7 @@ class InfoDelegate(QStyledItemDelegate):
         self.initStyleOption(o, idx)
         o.text = ""
         o.widget.style().drawControl(o.widget.style().ControlElement.CE_ItemViewItem, o, p, o.widget)
-        if it is None or it.is_folder:
+        if it is None or (it.is_folder and not it.failed):
             return
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
@@ -125,5 +126,5 @@ class InfoDelegate(QStyledItemDelegate):
         p.setPen(QColor(style.MUTED))
         r = QRectF(x, opt.rect.top() - 1, max(0, opt.rect.right() - x - 4), opt.rect.height())
         p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft,
-                   p.fontMetrics().elidedText(info_text(it), Qt.ElideRight, int(r.width())))
+                   p.fontMetrics().elidedText("" if it.is_folder else info_text(it), Qt.ElideRight, int(r.width())))
         p.restore()

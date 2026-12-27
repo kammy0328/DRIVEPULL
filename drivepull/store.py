@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from .log import log
+
 
 def load_json(path: Path, default):
     try:
@@ -28,7 +30,7 @@ def file_lock(path) -> threading.Lock:
         return _file_locks.setdefault(key, threading.Lock())
 
 
-def save_json(path, data) -> bool:
+def save_json(path, data, indent: Optional[int] = None) -> bool:
     """임시 파일에 쓴 뒤 바꿔치기해서 저장한다. 같은 파일은 한 번에 한 스레드만 쓴다: 두 스레드가 같은 임시 파일에
     겹쳐 쓰면 내용이 섞여서 파일이 깨지고, 다음에 켤 때 목록이 통째로 사라진다.
     data 가 함수면 잠금을 잡은 뒤에 불러서, 나중에 쓰는 쪽이 그 순간의 최신 내용을 남긴다."""
@@ -38,7 +40,9 @@ def save_json(path, data) -> bool:
             if callable(data):
                 data = data()
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
+                json.dump(data, f, ensure_ascii=False, indent=indent)
+                f.flush()
+                os.fsync(f.fileno())        # 내용이 디스크에 적히기 전에 이름만 바뀌면, 정전 때 빈 파일이 남는다
             for attempt in range(6):
                 try:
                     os.replace(tmp, path)
@@ -47,6 +51,7 @@ def save_json(path, data) -> bool:
                     time.sleep(0.03 * (attempt + 1))
         except OSError:
             pass
+        log.warning("저장하지 못함: %s", os.path.basename(str(path)))
         return False
 
 
@@ -101,7 +106,7 @@ class History:
         """"" = 안 받음, "received" = 받음, "changed" = 받은 뒤 드라이브에서 내용이 바뀜."""
         with self.lock:
             rec = self.data.get(it.id)
-        if rec is None:
+        if not isinstance(rec, dict):
             return ""
         return "received" if same_file(rec, item_signature(it)) else "changed"
 
@@ -128,9 +133,11 @@ class History:
         self.save()
 
     def save(self) -> None:
-        with self.lock:
-            self._timer = None
-            save_json(self.path, self.data)
+        def dump() -> dict:
+            with self.lock:
+                self._timer = None
+                return dict(self.data)
+        save_json(self.path, dump)          # 디스크에 쓰는 동안은 잠그지 않음 (화면이 기다리지 않게)
 
 
 class CopyRegistry:

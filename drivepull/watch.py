@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -53,11 +53,13 @@ class Watcher:
         self.on_new: Callable[[Watch, list], None] = lambda w, names: None
         self.lock = threading.RLock()
         self.watches: list[Watch] = []
+        names = {f.name for f in fields(Watch)}
         for d in load_json(path, []):
             try:
-                self.watches.append(Watch(**d))
-            except TypeError:
+                self.watches.append(Watch(**{k: v for k, v in d.items() if k in names}))
+            except (TypeError, AttributeError):
                 continue
+        self._skipped = ""                # 이번 확인에서 읽지 못한 폴더 안내
         self.checking: set[str] = set()
         self._now: set[str] = set()       # "지금 확인" 요청
         self._wake = threading.Event()
@@ -75,8 +77,10 @@ class Watcher:
         self.save()
 
     def save(self) -> None:
-        with self.lock:
-            save_json(self.path, [asdict(w) for w in self.watches])
+        def dump() -> list:
+            with self.lock:
+                return [asdict(w) for w in self.watches]
+        save_json(self.path, dump)          # 디스크에 쓰는 동안은 잠그지 않음 (화면이 기다리지 않게)
 
     # ---- 목록
     def snapshot(self) -> list[Watch]:
@@ -149,11 +153,11 @@ class Watcher:
                 return 0                     # 확인하는 사이에 삭제됨
             if new:
                 self.enqueue(new, w.save_dir, w.keep, w.underscore)
-                for it, _ in new:
-                    w.known[it.id] = item_signature(it)
+                with self.lock:
+                    w.known.update({it.id: item_signature(it) for it, _ in new})
             w.last_new = len(new)
             w.total_new += len(new)
-            w.last_error = ""
+            w.last_error = self._skipped
             if new:
                 log.info("감시 %s: 새 파일 %d개", w.name, len(new))
                 self.on_new(w, [it.name for it, _ in new])
@@ -174,31 +178,38 @@ class Watcher:
             if t.status in UNFINISHED:
                 queued.add(t.source.get("copied_from") or t.source.get("id"))
         found, now = [], time.time()
+        seen: dict[str, dict] = {}        # 한꺼번에 반영 (화면 쪽에서 저장하는 도중에 바뀌면 저장이 실패함)
+        bad: list[DriveItem] = []
         for kind, fid, rk in w.links:
             root = self.lister(DriveLink(kind, fid, rk))
+            bad += root.failed_folders()
             for it, rel in walk_with_paths(root):
                 if it.unsupported or it.id in queued:
                     continue
                 sig = item_signature(it)
                 old = w.known.get(it.id)
                 if old is not None and same_file(old, sig):
-                    w.known[it.id] = {k: sig.get(k) or old.get(k) for k in ("md5", "size", "mod")}
+                    seen[it.id] = {k: sig.get(k) or old.get(k) for k in ("md5", "size", "mod")}
                     continue
                 if self.history.state(it) == "received":
-                    w.known[it.id] = sig
+                    seen[it.id] = sig
                     continue
                 if w.blocked.get(it.id, 0) > now:
                     continue
                 found.append((it, rel))
+        with self.lock:
+            w.known.update(seen)
+        self._skipped = f"하위 폴더 {len(bad)}개를 읽지 못함 ({bad[0].name})" if bad else ""
         # 로그인 없는 목록에는 크기와 막힘 여부가 없어서 새 파일만 따로 확인
         public = [it for it, _ in found if it.mode == "public" and it.size is None]
         if public:
             probe_public_sizes(public, lambda it: None)
         out = []
         for it, rel in found:
-            if it.blocked:
-                w.blocked[it.id] = now + BLOCKED_RETRY
-            else:
+            with self.lock:
+                if it.blocked:
+                    w.blocked[it.id] = now + BLOCKED_RETRY
+                    continue
                 w.blocked.pop(it.id, None)
-                out.append((it, rel))
+            out.append((it, rel))
         return out

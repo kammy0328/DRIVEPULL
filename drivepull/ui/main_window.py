@@ -132,6 +132,7 @@ class MainWindow(QMainWindow):
         self._prev_text = ""
         self._dl_reorder = False
         self._expired_told = False
+        self._after_login: list[str] = []      # 로그인이 만료돼서 이어받지 못한 파일: 다시 로그인하면 이어받음
         from PySide6.QtWidgets import QApplication as _App
         _App.instance().commitDataRequest.connect(self._session_ending)
         self.taskbar = Taskbar()
@@ -187,11 +188,13 @@ class MainWindow(QMainWindow):
         if a.expired and not self._expired_told:
             self._expired_told = True
             self._toast("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요.", error=True)
-        left = {t.uid: t for t in mgr.partial_tasks()}
+        # 받다 만 파일이 있는지는 기록으로만 본다 (디스크를 보러 가면 NAS 가 꺼져 있을 때 켜지자마자 화면이 멈춤)
+        left = any(t.done_bytes > 0 and t.status in UNFINISHED for t in mgr.snapshot())
         again = [u for u in (self._updated if self._updated is not None else mgr.interrupted)
                  if (t := mgr.get(u)) and t.status in ("paused", "error")]
-        if a.expired:      # 로그인이 필요한 파일일 수 있으니 자동으로 시작하지 않음
-            again = [u for u in again if mgr.get(u).source.get("mode") == "public"]
+        if a.expired:      # 로그인이 필요한 파일일 수 있으니 다시 로그인하면 이어받음
+            self._after_login = [u for u in again if mgr.get(u).source.get("mode") != "public"]
+            again = [u for u in again if u not in set(self._after_login)]
         if self._updated is not None:
             mgr.resume(again)
             QTimer.singleShot(600, lambda: self._toast(f"{APP_VERSION}로 업데이트했어요"))
@@ -517,8 +520,8 @@ class MainWindow(QMainWindow):
         self.tree.headerItem().setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
         hh = self.tree.header()
         # 열 너비: 드래그 조절, 경계 더블클릭으로 내용 맞춤, 머리글 우클릭 메뉴, 너비 기억
-        self.tree_cols = Columns(self.tree, "files3", self.s,
-                                 {0: 400, 1: 190, 2: 84, 3: 60, 4: 72, 5: 112}, fill_col=0)
+        self.tree_cols = Columns(self.tree, "files4", self.s,
+                                 {0: 360, 1: 190, 2: 84, 3: 60, 4: 112, 5: 112}, fill_col=0)
         self.tree_cols.name_extra = 76        # 이름 앞 썸네일 자리
         for col in (2, 4, 5):
             self.tree.setItemDelegateForColumn(col, NumDelegate(self.tree))
@@ -947,7 +950,9 @@ class MainWindow(QMainWindow):
             return
         self._expired_told = False
         mgr = self.svc.manager
-        again = [t.uid for t in mgr.snapshot() if t.status == "error" and "로그인" in t.error]
+        waiting, self._after_login = set(self._after_login), []
+        again = [t.uid for t in mgr.snapshot() if t.status == "error" and "로그인" in t.error
+                 or t.uid in waiting and t.status == "paused"]
         mgr.resume(again)       # 로그인이 풀려서 멈췄던 파일은 바로 이어받기
         self._toast(f"{self.svc.auth.email} 계정으로 로그인했어요"
                     + (f". 멈췄던 파일 {len(again)}개를 이어받아요" if again else ""))
@@ -985,6 +990,8 @@ class MainWindow(QMainWindow):
         req = self._req
         self.toast.dismiss()
         self._switch_page(0)
+        if getattr(self, "player", None) is not None:
+            self.player.detach()       # 재생 중인 영상은 그대로 두고, 곧 없어질 목록과의 연결만 끊음
         self.grid.set_root(None)
         self.tree.clear()
         self._id_to_items.clear()
@@ -999,7 +1006,7 @@ class MainWindow(QMainWindow):
 
         def run():
             hint = "  (비공개 폴더라면 왼쪽 아래에서 구글 로그인 후 다시 불러오세요)" \
-                if not api.usable and not self.svc.auth.logged_in else ""
+                if not api.usable else ""
             base = [0]
             prog = lambda n: self.bridge.count.emit(base[0] + n, req)  # noqa: E731
             roots, good, errors = [], [], []
@@ -1045,8 +1052,13 @@ class MainWindow(QMainWindow):
             self._show_list(False, "목록을 불러오지 못했어요", err)
             log.warning("목록 실패: %s", err)
             return
+        bad = root.failed_folders()
         if err:
             self._toast(f"일부 링크를 불러오지 못했어요: {err}", error=True)
+        elif bad:
+            log.warning("폴더 %d개를 읽지 못함: %s (%s)", len(bad), bad[0].name, bad[0].failed)
+            self._toast(f"'{bad[0].name}'" + (f" 등 폴더 {len(bad)}개를" if len(bad) > 1 else " 폴더를")
+                        + " 읽지 못했어요. 안에 있는 파일이 목록에 없으니 다시 불러와 주세요.", error=True)
         self.root_item = root
         if {x.id for x in links} != {x.id for x in self._links}:
             self._set_dest("")       # 다른 링크면 저장 위치를 새로 고르게 (엉뚱한 폴더에 받는 실수 방지)
@@ -1086,6 +1098,11 @@ class MainWindow(QMainWindow):
             q.setFlags(q.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
             q.setText(3, "폴더")
             q.setForeground(3, QColor(style.MUTED))
+            if it.failed:
+                q.setText(1, "읽지 못함")
+                q.setForeground(1, QColor(style.ERR))
+                q.setToolTip(0, f"이 폴더의 목록을 다 읽지 못했어요. 다시 불러와 주세요.\n{it.failed}")
+                q.setToolTip(1, it.failed)
             for c in it.children:
                 self._make_item(c, q)
             if not it.children:       # 파일이 있으면 폴더 체크는 안쪽 상태로 자동 계산됨
@@ -1433,7 +1450,9 @@ class MainWindow(QMainWindow):
                               .replace("&", "&&") if self.save_dir else "저장 위치 선택")
 
     def _recent_dirs(self) -> list:
-        return [d for d in self.s.extra.get("recent_dirs", []) if os.path.isdir(d)]
+        """최근 저장 위치. NAS 는 있는지 확인하지 않는다 (꺼져 있으면 확인하는 데만 수십 초 걸려 화면이 멈춤)."""
+        return [d for d in self.s.extra.get("recent_dirs", [])
+                if isinstance(d, str) and (is_network_path(d) or os.path.isdir(d))]
 
     def _use_dest(self, d: str):
         d = os.path.normpath(d)
@@ -2023,25 +2042,28 @@ class MainWindow(QMainWindow):
             if r != QMessageBox.Yes:
                 e.ignore()
                 return
-        self.s.window_geometry = bytes(self.saveGeometry().toHex()).decode()
-        self.s.save()
         self._dl_timer.stop()
-        if self._cancel:
-            self._cancel.set()
-        self.loader.shutdown()
-        keep_awake(False)
-        if self.tray is not None:
-            self.tray.hide()
-        if getattr(self, "player", None) is not None:
-            self.player.close()
-        if getattr(self, "stream", None) is not None:
-            self.stream.shutdown()
-        self.svc.shutdown()   # 받던 연결을 모두 멈추고 파일을 닫은 뒤
-        if discard:
-            mgr.discard_unfinished()
-        # 다 받은 항목(완료·이미 있음·취소됨)은 목록에서 정리 (받은 파일은 디스크에 그대로)
-        mgr.clear_finished()
-        mgr.save_queue()
+
+        def geometry():
+            self.s.window_geometry = bytes(self.saveGeometry().toHex()).decode()
+            self.s.save()
+        # 하나가 실패해도 나머지는 끝까지 한다: 중간에 멈추면 창만 사라지고 앱은 남아서 다시 켜지지 않게 됨
+        for step in (geometry,
+                     lambda: self._cancel and self._cancel.set(),
+                     self.loader.shutdown,
+                     lambda: keep_awake(False),
+                     lambda: self.tray is not None and self.tray.hide(),
+                     lambda: getattr(self, "player", None) is not None and self.player.close(),
+                     lambda: getattr(self, "stream", None) is not None and self.stream.shutdown(),
+                     self.svc.shutdown,          # 받던 연결을 모두 멈추고 파일을 닫은 뒤
+                     lambda: discard and mgr.discard_unfinished(),
+                     # 다 받은 항목(완료·이미 있음·취소됨)은 목록에서 정리 (받은 파일은 디스크에 그대로)
+                     mgr.clear_finished,
+                     mgr.save_queue):
+            try:
+                step()
+            except Exception as ex:  # noqa: BLE001
+                log.error("종료 중 오류", exc_info=ex)
         e.accept()
         from PySide6.QtWidgets import QApplication
         QApplication.exit(0)   # quit() 은 창 닫기를 다시 불러서 쓰지 않음

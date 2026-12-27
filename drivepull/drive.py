@@ -66,6 +66,8 @@ def parse_link(text: str) -> Optional[DriveLink]:
     text = text.strip()
     if not text:
         return None
+    if re.match(r"(?:drive|docs)\.google\.com/", text):        # https:// 없이 복사한 링크
+        text = "https://" + text
     if re.fullmatch(_ID, text):
         return DriveLink("unknown", text)
     try:
@@ -82,16 +84,16 @@ def parse_link(text: str) -> Optional[DriveLink]:
     m = re.search(r"/(?:file|document|spreadsheets|presentation|drawings)/(?:u/\d+/)?d/(" + _ID + ")", u.path)
     if m:
         return DriveLink("file", m.group(1), rk)
-    if "id" in q and re.fullmatch(_ID, q["id"][0]):
-        kind = "folder" if "folderview" in u.path else "unknown"
-        return DriveLink(kind, q["id"][0], rk)
+    m = re.match(_ID, (q.get("id") or [""])[0])         # 괄호나 마침표가 뒤에 붙은 채 복사돼도 읽음
+    if m:
+        return DriveLink("folder" if "folderview" in u.path else "unknown", m.group(0), rk)
     return None
 
 
 def parse_links(text: str) -> list[DriveLink]:
     """붙여넣은 글에서 드라이브 링크를 모두 찾는다 (줄바꿈·공백·쉼표로 구분). 같은 항목은 한 번만."""
     found, seen = [], set()
-    urls = re.findall(r"https?://[^\s,;<>\"']+", text)
+    urls = re.findall(r"(?:https?://|(?<![\w./-])(?:drive|docs)\.google\.com/)[^\s,;<>\"']+", text)
     candidates = urls if urls else [x for x in re.split(r"[\s,;]+", text) if x]
     for u in candidates:
         lk = parse_link(u)
@@ -124,6 +126,7 @@ class DriveItem:
     blocked: bool = False   # 소유자가 보기 전용으로 다운로드를 막아둔 파일
     received: str = ""      # "" | "received"(받음) | "changed"(받은 뒤 바뀜)
     virtual: bool = False   # 링크 여러 개를 묶은 가상 폴더 (저장 경로에 이름을 넣지 않음)
+    failed: str = ""        # 목록을 읽지 못한 폴더: 이유 (안에 파일이 더 있을 수 있음)
 
     def walk_files(self):
         if self.is_folder:
@@ -131,6 +134,13 @@ class DriveItem:
                 yield from c.walk_files()
         else:
             yield self
+
+    def failed_folders(self) -> list["DriveItem"]:
+        """읽지 못한 하위 폴더들."""
+        out = [self] if self.failed else []
+        for c in self.children:
+            out.extend(c.failed_folders())
+        return out
 
     def total_size(self) -> int:
         return sum(f.size or 0 for f in self.walk_files())
@@ -179,12 +189,18 @@ def _api_error(resp: requests.Response) -> Exception:
     reason, message = "", ""
     try:
         err = resp.json().get("error", {})
-        message = err.get("message", "")
-        errs = err.get("errors") or []
-        if errs:
-            reason = errs[0].get("reason", "")
-    except ValueError:
-        message = resp.text[:200]
+        if isinstance(err, dict):
+            message = err.get("message", "") or ""
+            errs = err.get("errors") or []
+            if errs:
+                reason = errs[0].get("reason", "")
+        else:
+            message = str(err)
+    except (ValueError, AttributeError, requests.RequestException):
+        try:
+            message = resp.text[:200]
+        except requests.RequestException:
+            pass
     code = resp.status_code
     if reason in ("downloadQuotaExceeded",) or "quota" in message.lower() and code == 403 \
             and "download" in message.lower():
@@ -225,6 +241,14 @@ BLOCKED_PHRASES = (
 )
 
 
+class LoginNeeded(DownloadError):
+    """로그인이 만료됨. 공개 링크로 받을 수 있는 파일이면 엔진이 그렇게 이어받는다."""
+    login = True
+
+
+EXPIRED_MSG = "구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요"
+
+
 class _Abusive(Exception):
     pass
 
@@ -242,15 +266,20 @@ class DriveAPI:
 
     @property
     def usable(self) -> bool:
-        return (self.auth is not None and self.auth.logged_in) or bool(self.api_key)
+        """API 로 읽을 수 있는지. 로그인이 만료됐으면 아니라고 본다 (공개 링크 방식으로라도 받을 수 있게)."""
+        return self.signed_in or bool(self.api_key)
+
+    @property
+    def signed_in(self) -> bool:
+        return self.auth is not None and self.auth.logged_in and not getattr(self.auth, "expired", False)
 
     def _headers(self, rk_pairs: dict[str, str] | None = None) -> dict:
         h = {}
-        if self.auth is not None and self.auth.logged_in:
+        if self.auth is not None and self.auth.logged_in and (self.signed_in or not self.api_key):
             try:
                 h.update(self.auth.headers())
             except LoginExpired:
-                raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
+                raise LoginNeeded(EXPIRED_MSG)
             except Exception as e:  # noqa: BLE001
                 if type(e).__name__ in ("TransportError", "RefreshError"):   # 토큰을 새로 받으려는데 인터넷이 없거나 구글이 잠깐 오류
                     raise TransientError(f"인터넷 연결을 확인해 주세요 ({e})", conn=True)
@@ -261,7 +290,7 @@ class DriveAPI:
 
     def _params(self, p: dict) -> dict:
         p = dict(p)
-        if not (self.auth is not None and self.auth.logged_in) and self.api_key:
+        if not self.signed_in and self.api_key:
             p["key"] = self.api_key
         return p
 
@@ -277,7 +306,8 @@ class DriveAPI:
                 r = sess.request(method, API + path, params=self._params(params or {}), headers=h,
                                  json=json_body, timeout=TIMEOUT, stream=stream)
             except requests.RequestException as e:
-                if attempt == 5:
+                # 다운로드 요청은 엔진이 다시 시도한다: 여기서 오래 붙잡으면 그동안 일시정지·종료가 안 됨
+                if attempt == 5 or stream and attempt == 1:
                     raise TransientError(str(e), conn=True)
                 threading.Event().wait(1.5 ** attempt)
                 continue
@@ -289,7 +319,7 @@ class DriveAPI:
                 try:
                     self.auth.force_refresh()
                 except LoginExpired:
-                    raise DownloadError("구글 로그인이 만료됐어요. 왼쪽 아래에서 다시 로그인해 주세요")
+                    raise LoginNeeded(EXPIRED_MSG)
                 except Exception as e:  # noqa: BLE001
                     if type(e).__name__ not in ("TransportError", "RefreshError"):
                         raise
@@ -393,20 +423,38 @@ def list_api(api: DriveAPI, link: DriveLink, progress: Callable[[int], None] | N
     count = [0]
     lock = threading.Lock()
 
-    def fill(folder: DriveItem, pool: ThreadPoolExecutor) -> list:
+    def fill(folder: DriveItem, pool: ThreadPoolExecutor, above: frozenset) -> list:
+        """above: 이 폴더를 담고 있는 폴더들. 바로가기가 자기 상위 폴더를 가리키면 끝없이 돌게 되므로 건너뛴다."""
         if cancel is not None and cancel.is_set():
             return []
-        metas = api.children(folder.id, folder.resource_key)
+        above = above | {folder.id}
+        try:
+            metas = api.children(folder.id, folder.resource_key)
+        except LoginNeeded:
+            raise
+        except (DownloadError, TransientError) as e:
+            if folder is root:
+                raise
+            folder.failed = str(e)       # 폴더 하나를 못 읽었다고 나머지 목록까지 버리지는 않음 (화면에 표시)
+            return []
         futs = []
         for m in metas:
             it = _item_from_meta(m)
             if m.get("mimeType") == SHORTCUT_MIME:
-                it = _resolve_shortcut(api, it, m)
+                try:
+                    it = _resolve_shortcut(api, it, m)
+                except LoginNeeded:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    folder.failed = f"바로가기 '{it.name}'을 읽지 못함: {e}"
+                    continue
                 if it is None:
                     continue
+            if it.is_folder and it.id in above:
+                continue
             folder.children.append(it)
             if it.is_folder:
-                futs.append(pool.submit(fill, it, pool))
+                futs.append(pool.submit(fill, it, pool, above))
         with lock:
             count[0] += len(metas)
             if progress:
@@ -414,7 +462,7 @@ def list_api(api: DriveAPI, link: DriveLink, progress: Callable[[int], None] | N
         return futs
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        pending = [pool.submit(fill, root, pool)]
+        pending = [pool.submit(fill, root, pool, frozenset())]
         while pending:
             f = pending.pop()
             pending.extend(f.result())
@@ -429,8 +477,10 @@ def _resolve_shortcut(api: DriveAPI, it: DriveItem, meta: dict) -> Optional[Driv
         return None
     try:
         tm = api.get(tid, (meta.get("shortcutDetails") or {}).get("targetResourceKey", ""))
-    except Exception:  # noqa: BLE001
-        return None
+    except LoginNeeded:
+        raise
+    except DownloadError:
+        return None          # 지워졌거나 권한이 없는 파일을 가리키는 바로가기
     t = _item_from_meta(tm)
     t.name = safe_name(meta.get("name") or t.name)
     if t.export_mime:
@@ -470,11 +520,26 @@ def page_date(text: str, today: date | None = None) -> str:
     return ""
 
 
-def _public_folder(sess: requests.Session, fid: str, rk: str) -> tuple[str, list[tuple[str, str, str, bool, str]]]:
+PAGE_WAITS = (1.0, 3.0, 6.0)      # 공개 폴더 페이지를 못 읽었을 때 다시 해 보는 간격(초)
+
+
+def _public_folder(sess: requests.Session, fid: str, rk: str,
+                   cancel: threading.Event | None = None) -> tuple[str, list[tuple[str, str, str, bool, str]]]:
     params = {"id": fid}
     if rk:
         params["resourcekey"] = rk
-    r = sess.get("https://drive.google.com/embeddedfolderview", params=params, timeout=TIMEOUT)
+    for wait in PAGE_WAITS + (None,):
+        try:
+            r = sess.get("https://drive.google.com/embeddedfolderview", params=params, timeout=TIMEOUT)
+            if r.status_code != 429 and r.status_code < 500:
+                break
+            why = ("구글이 요청이 많다고 잠깐 막았어요. 잠시 뒤 다시 불러오세요" if r.status_code == 429
+                   else f"구글 서버 오류 ({r.status_code}). 잠시 뒤 다시 불러오세요")
+        except requests.RequestException as e:
+            why = f"인터넷 연결을 확인해 주세요 ({e.__class__.__name__})"
+        if wait is None or (cancel is not None and cancel.is_set()):
+            raise DownloadError(why)
+        (cancel or threading.Event()).wait(wait)
     if r.status_code == 404:
         raise DownloadError("폴더를 찾을 수 없습니다. 링크가 공개 상태인지 확인하거나 구글 로그인 후 다시 시도하세요")
     if r.status_code >= 400 or "accounts.google.com" in r.url:
@@ -503,22 +568,28 @@ def list_public(link: DriveLink, progress: Callable[[int], None] | None = None,
         pr = src.probe(sess)
         return DriveItem(id=link.id, name=safe_name(pr.filename or link.id), size=pr.size, mode="public",
                          resource_key=link.resource_key, thumb_url=public_thumb(link.id, link.resource_key))
-    title, entries = _public_folder(sess, link.id, link.resource_key)
+    title, entries = _public_folder(sess, link.id, link.resource_key, cancel)
     root = DriveItem(id=link.id, name=safe_name(title), is_folder=True, mode="public",
                      resource_key=link.resource_key)
     count = [0]
-    stack = [(root, entries)]
+    stack = [(root, entries, frozenset({link.id}))]
     while stack:
         if cancel is not None and cancel.is_set():
             break
-        folder, ents = stack.pop()
+        folder, ents, above = stack.pop()
         for eid, name, crk, is_dir, when in ents:
+            if is_dir and eid in above:
+                continue            # 자기 상위 폴더를 가리키는 바로가기
             it = DriveItem(id=eid, name=safe_name(name), is_folder=is_dir, mode="public", resource_key=crk,
                            thumb_url="" if is_dir else public_thumb(eid, crk), modified=when)
             folder.children.append(it)
             if is_dir:
-                _, sub = _public_folder(sess, eid, crk)
-                stack.append((it, sub))
+                try:
+                    _, sub = _public_folder(sess, eid, crk, cancel)
+                except DownloadError as e:
+                    it.failed = str(e)
+                    continue
+                stack.append((it, sub, above | {eid}))
         count[0] += len(ents)
         if progress:
             progress(count[0])
@@ -682,7 +753,7 @@ class ApiSource:
             r.close()
 
     def open(self, sess, start, end) -> requests.Response:
-        extra = {}
+        extra = {"Accept-Encoding": "identity"}      # 압축해서 보내면 크기와 위치가 어긋남
         if start is not None:
             extra["Range"] = f"bytes={start}-{'' if end is None else end}"
         for _ in range(2):
@@ -759,7 +830,7 @@ class PublicSource:
         raise TransientError(f"구글이 다운로드 대신 안내 페이지를 보냄 ({title})", wait=30, throttle=True)
 
     def _get(self, sess, url, start, end) -> requests.Response:
-        h = {}
+        h = {"Accept-Encoding": "identity"}
         if start is not None:
             h["Range"] = f"bytes={start}-{'' if end is None else end}"
         try:
@@ -769,13 +840,22 @@ class PublicSource:
         if r.status_code == 429 or r.status_code >= 500:
             r.close()
             raise TransientError(f"서버 응답 {r.status_code}", throttle=r.status_code == 429)
+        if r.status_code >= 400 and not self._is_page(r):
+            r.close()
+            raise TransientError(f"서버 응답 {r.status_code}")     # 오류 내용을 파일로 저장하지 않게
         return r
+
+    @staticmethod
+    def _is_page(r: requests.Response) -> bool:
+        """구글이 파일 대신 보낸 안내 페이지인지. 받으려는 파일이 .html 인 경우와 구분한다 (파일이면 '첨부'로 옴)."""
+        return "text/html" in r.headers.get("Content-Type", "") \
+            and "attachment" not in r.headers.get("Content-Disposition", "").lower()
 
     def _resolve(self, sess, start, end) -> requests.Response:
         url = self._base_url()
         for _ in range(3):
             r = self._get(sess, url, start, end)
-            if "text/html" not in r.headers.get("Content-Type", ""):
+            if not self._is_page(r):
                 with self._lock:
                     self.url = url
                     self.cookies.update(sess.cookies.get_dict())
@@ -798,7 +878,7 @@ class PublicSource:
         if self.url is None:
             return self._resolve(sess, start, end)
         r = self._get(sess, self.url, start, end)
-        if "text/html" in r.headers.get("Content-Type", ""):
+        if self._is_page(r):
             r.close()
             with self._lock:
                 self.url = None

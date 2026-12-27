@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,7 +27,7 @@ class ThumbLoader(QObject):
         self.dir.mkdir(exist_ok=True)
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.mem: OrderedDict[str, QImage] = OrderedDict()
-        self.failed: set[str] = set()
+        self.failed: dict[str, float] = {}      # 못 받은 썸네일 → 다시 시도해도 되는 시각 (잠깐 끊긴 것일 수 있음)
         self.pending: set[str] = set()
         self.wanted: set[str] = set()
         self.lock = threading.Lock()
@@ -57,9 +58,10 @@ class ThumbLoader(QObject):
         """items: DriveItem 목록. 화면에 보이는 순서대로 넣으면 그 순서로 받는다."""
         with self.lock:
             self.wanted = {it.id for it in items}
+            now = time.monotonic()
             jobs = [it for it in items
                     if it.thumb_url and it.id not in self.mem and it.id not in self.pending
-                    and it.id not in self.failed]
+                    and self.failed.get(it.id, 0) <= now]
             for it in jobs:
                 self.pending.add(it.id)
         for it in jobs:
@@ -70,6 +72,10 @@ class ThumbLoader(QObject):
         if s is None:
             s = self._local.s = make_session()
         return s
+
+    def _fail(self, fid: str, wait: float) -> None:
+        with self.lock:
+            self.failed[fid] = time.monotonic() + wait
 
     def _job(self, fid: str, url: str, mode: str) -> None:
         try:
@@ -84,13 +90,11 @@ class ThumbLoader(QObject):
                 headers = self.headers_fn() if mode == "api" else {}
                 r = self._session().get(url, headers=headers, timeout=(10, 30))
                 if r.status_code != 200 or not r.headers.get("Content-Type", "").startswith("image"):
-                    with self.lock:
-                        self.failed.add(fid)
+                    self._fail(fid, 60 if r.status_code == 429 or r.status_code >= 500 else 600)
                     return
                 img.loadFromData(QByteArray(r.content))
                 if img.isNull():
-                    with self.lock:
-                        self.failed.add(fid)
+                    self._fail(fid, 600)
                     return
                 if img.width() > MAX_W:
                     img = img.scaledToWidth(MAX_W, Qt.SmoothTransformation)
@@ -107,8 +111,7 @@ class ThumbLoader(QObject):
                     self.mem.popitem(last=False)
             self.loaded.emit(fid)
         except Exception:  # noqa: BLE001
-            with self.lock:
-                self.failed.add(fid)
+            self._fail(fid, 30)
         finally:
             with self.lock:
                 self.pending.discard(fid)

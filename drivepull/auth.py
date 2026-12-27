@@ -62,6 +62,14 @@ def import_client_secret(path: str) -> None:
     CLIENT_SECRET_PATH.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _request():
+    """로그인 확인용 요청. 기본은 120초까지 기다려서, 인터넷이 불안하면 앱을 켠 뒤 한참 동안 아무것도 받지 못한다."""
+    from functools import partial
+
+    from google.auth.transport.requests import Request
+    return partial(Request(), timeout=20)
+
+
 class GoogleAuth:
     def __init__(self) -> None:
         self.creds = None
@@ -184,8 +192,7 @@ class GoogleAuth:
         if self.creds is None:
             return
         if not self.creds.valid:
-            from google.auth.transport.requests import Request
-            self.creds.refresh(Request())
+            self.creds.refresh(_request())
             self._save()
 
     def headers(self) -> dict:
@@ -208,9 +215,8 @@ class GoogleAuth:
         with self._lock:
             if self.creds is None:
                 return
-            from google.auth.transport.requests import Request
             try:
-                self.creds.refresh(Request())
+                self.creds.refresh(_request())
             except Exception as e:  # noqa: BLE001
                 if _expired(e):
                     log.warning("로그인 만료: %s", e)

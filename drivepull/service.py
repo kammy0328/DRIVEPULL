@@ -12,7 +12,7 @@ from .auth import GoogleAuth
 from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
 from .disk import is_network_path, shortage
 from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, list_link
-from .engine import UNFINISHED, DownloadError, DownloadManager, Task
+from .engine import UNFINISHED, DownloadError, DownloadManager, Listing, Task
 from .log import log
 from .store import CopyRegistry, History
 from .watch import Watcher
@@ -34,6 +34,7 @@ class Service:
         self.manager._cleanup_hook = self._cleanup
         self.manager.anonymous = lambda: not self.api().usable
         self.manager._done_hook = self.history.record
+        self.manager.known = self._known
         self.manager.load_queue()
         # 강제 종료 등으로 정리 못 하고 남은 완료 항목도 시작할 때 정리
         self.manager.clear_finished()
@@ -58,6 +59,8 @@ class Service:
             return ApiSource(self.api(), s["id"], s.get("rk", ""))
         if mode == "public":
             return PublicSource(s["id"], s.get("rk", ""))
+        if not s.get("export"):
+            self._fill_md5(t)
         return ApiSource(self.api(), s["id"], s.get("rk", ""), s.get("export"))
 
     def _fill_md5(self, t: Task) -> None:
@@ -71,6 +74,12 @@ class Service:
         if meta.get("md5Checksum") and (t.size is None or str(t.size) == str(meta.get("size", t.size))):
             t.md5 = meta["md5Checksum"]
 
+    def _known(self, t: Task) -> bool:
+        """저장 위치에 있는 파일이 이 앱으로 받은 바로 그 내용인지 (기록에 같은 파일·같은 검사값·같은 위치로 남아 있음)."""
+        rec = self.history.get(t.source.get("copied_from") or t.source.get("id") or "")
+        return bool(isinstance(rec, dict) and t.md5 and rec.get("md5") == t.md5.lower()
+                    and os.path.normcase(rec.get("path") or "") == os.path.normcase(t.dest))
+
     def source_for_item(self, it: DriveItem):
         """미리보기 재생용 소스 (다운로드와 같은 규칙: 로그인했으면 API, 아니면 공개 링크)."""
         fake = Task(name=it.name, dest="", source={"mode": it.mode, "id": it.id, "rk": it.resource_key})
@@ -79,7 +88,7 @@ class Service:
     # ---- 구글 제한 우회용 임시 사본
     def _quota_fallback(self, t: Task, err):
         """할당량 초과 파일을 내 드라이브에 사본으로 만든 뒤 사본을 받는다."""
-        if not self.auth.logged_in:
+        if not self.auth.logged_in or self.auth.expired:
             return None   # 로그인 안 됨 → 대기 후 자동 재시도
         api = self.api()
         orig = t.source["id"]
@@ -176,11 +185,13 @@ class Service:
 
     def shortage(self, tasks: list[Task]):
         pending = [t for t in self.manager.snapshot() if t.status in UNFINISHED]
-        short = shortage(tasks, pending)
+        listed = Listing(t.part_path for t in list(tasks) + pending)
+        started = lambda t: listed.size(t.part_path) is not None  # noqa: E731  받다 만 파일이 있는지
+        short = shortage(tasks, pending, started)
         if short and any(t.stage for t in tasks):
             # 임시 폴더만 모자란 경우는 엔진이 그 파일을 저장 위치에 바로 받으므로 막지 않는다
             direct = [Task(name=t.name, dest=t.dest, source=t.source, size=t.size) for t in tasks]
-            return shortage(direct, pending)
+            return shortage(direct, pending, started)
         return short
 
     def start(self, tasks: list[Task]) -> int:

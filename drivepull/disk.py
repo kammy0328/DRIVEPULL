@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 
 def existing_parent(path: str) -> str:
@@ -69,23 +69,26 @@ def allocated(path: str) -> int:
         return 0
 
 
-def need_bytes(task) -> int:
+def need_bytes(task, started: Callable = lambda t: True) -> int:
     """이 작업을 끝내려면 앞으로 더 필요한 디스크 공간."""
     if not task.size:
         return 0
-    return max(0, task.size - allocated(task.part_path))
+    from .engine import fs_path
+    return max(0, task.size - (allocated(fs_path(task.part_path)) if started(task) else 0))
 
 
-def shortage(new_tasks: Iterable, pending_tasks: Iterable = ()) -> list[tuple[str, int, int]]:
-    """공간이 모자란 드라이브 목록 [(경로, 필요, 남음)]. 이미 받고 있는 작업이 쓸 공간도 합친다."""
+def shortage(new_tasks: Iterable, pending_tasks: Iterable = (),
+             started: Callable = lambda t: True) -> list[tuple[str, int, int]]:
+    """공간이 모자란 드라이브 목록 [(경로, 필요, 남음)]. 이미 받고 있는 작업이 쓸 공간도 합친다.
+    started(작업): 받다 만 파일이 디스크에 있는지. 없는 게 확실하면 파일마다 물어보지 않는다 (NAS 에서 느림)."""
     need: dict[str, int] = {}
     where: dict[str, str] = {}
 
     def parts(t):
         """(경로, 필요한 공간). 임시 폴더를 거치는 작업은 임시 폴더에 받을 만큼, 저장 위치에 파일 전체만큼."""
         if getattr(t, "stage", ""):
-            return [(t.stage, need_bytes(t)), (t.dest, t.size or 0)]
-        return [(t.dest, need_bytes(t))]
+            return [(t.stage, need_bytes(t, started)), (t.dest, t.size or 0)]
+        return [(t.dest, need_bytes(t, started))]
 
     for t in new_tasks:
         for path, n in parts(t):

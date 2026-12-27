@@ -60,7 +60,8 @@ def reveal(path: str) -> str:
     try:
         if sys.platform == "win32":
             if is_file:
-                subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
+                # 경로에 쉼표가 있으면 따옴표가 있어야 함 (없으면 엉뚱하게 '문서' 폴더가 열림)
+                subprocess.Popen(f'explorer /select,"{os.path.normpath(target)}"')
             else:
                 os.startfile(target)  # type: ignore[attr-defined]
         elif sys.platform == "darwin":
