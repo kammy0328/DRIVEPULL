@@ -5,11 +5,13 @@ import json
 import os
 import sys
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from .store import save_json
+
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.16.1"
+APP_VERSION = "0.17.0"
 
 
 def app_dir() -> Path:
@@ -72,11 +74,26 @@ class Settings:
         s = cls()
         try:
             data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            for k, v in data.items():
-                if hasattr(s, k) and not k.startswith("_"):
-                    setattr(s, k, v)
         except (OSError, ValueError):
-            pass
+            data = {}
+        names = {f.name for f in fields(cls)}
+        for k, v in data.items() if isinstance(data, dict) else ():
+            if k not in names:
+                continue
+            old = getattr(s, k)
+            # 종류가 다른 값은 버리고 기본값을 씀 (파일이 상해도 앱은 켜지게)
+            if isinstance(old, bool) or isinstance(v, bool):
+                ok = isinstance(old, bool) and isinstance(v, bool)
+            elif isinstance(old, int):
+                ok = isinstance(v, (int, float))
+                v = int(v) if ok and v == v and abs(v) < 1e9 else old
+            else:
+                ok = isinstance(v, type(old))
+            if ok:
+                setattr(s, k, v)
+        for k, kind in (("recent_links", list), ("recent_dirs", list)):
+            if not isinstance(s.extra.get(k, kind()), kind):
+                s.extra.pop(k)
         if not s.extra.get("v2"):
             # 0.2 이하 기본값(8)은 자동 조절 최대값으로 쓰기엔 낮아서 16으로 올린다
             if s.connections_per_file == 8:
@@ -86,15 +103,11 @@ class Settings:
             s.last_save_dir = str(Path.home() / "Downloads")
         s.connections_per_file = max(1, min(32, int(s.connections_per_file)))
         s.concurrent_files = max(1, min(10, int(s.concurrent_files)))
-        try:
-            s.speed_limit_mb = max(0, min(2000, int(s.speed_limit_mb)))
-        except (TypeError, ValueError):
-            s.speed_limit_mb = 0
+        s.speed_limit_mb = max(0, min(2000, int(s.speed_limit_mb)))
         return s
 
     def save(self) -> None:
+        """저장하지 못해도 예외를 내지 않는다 (창을 닫는 도중에 멈추면 앱이 꺼지지도 켜지지도 않게 됨)."""
         with self._lock:
-            data = {k: v for k, v in asdict(self).items() if not k.startswith("_")}
-            tmp = SETTINGS_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, SETTINGS_PATH)
+            save_json(SETTINGS_PATH, lambda: {k: v for k, v in asdict(self).items() if not k.startswith("_")},
+                      indent=2)

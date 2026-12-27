@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import time
 
 from PySide6.QtCore import QLockFile, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -25,16 +26,30 @@ class SingleInstance(QObject):
         self.server = None
         self._mutex = None
 
-    def acquire(self) -> bool:
-        """처음 실행이면 True. 이미 실행 중이면 그 창을 깨우고 False."""
-        if not self.lockfile.tryLock(200):
-            s = QLocalSocket()
-            s.connectToServer(self.name)
-            if s.waitForConnected(1500):
-                s.write(b"show")
-                s.waitForBytesWritten(1000)
-                s.disconnectFromServer()
+    def _wake_other(self) -> bool:
+        """켜져 있는 앱의 창을 앞으로 가져온다. 그 앱이 알았다고 답하면 True."""
+        s = QLocalSocket()
+        s.connectToServer(self.name)
+        if not s.waitForConnected(1500):
             return False
+        s.write(b"show")
+        s.waitForBytesWritten(1000)
+        ok = s.bytesAvailable() > 0 or s.waitForReadyRead(2000)      # 답이 벌써 와 있을 수 있음
+        s.disconnectFromServer()
+        return ok
+
+    def acquire(self, patience: float = 20.0) -> bool:
+        """처음 실행이면 True. 이미 실행 중이면 그 창을 깨우고 False.
+        답이 없으면 꺼지는 중인 것이므로(받던 파일을 멈추고 정리하는 데 몇 초 걸림) 다 꺼질 때까지 기다렸다가 켠다."""
+        if not self.lockfile.tryLock(200):
+            end = time.monotonic() + patience
+            while not self._wake_other():
+                if self.lockfile.tryLock(500):
+                    break
+                if time.monotonic() > end:
+                    return False
+            else:
+                return False
         QLocalServer.removeServer(self.name)
         self.server = QLocalServer(self)
         self.server.setSocketOptions(QLocalServer.UserAccessOption)
@@ -54,6 +69,8 @@ class SingleInstance(QObject):
         c = self.server.nextPendingConnection()
         if c is not None:
             c.disconnected.connect(c.deleteLater)
+            c.write(b"ok")
+            c.flush()
         self.activated.emit()
 
     def release(self):

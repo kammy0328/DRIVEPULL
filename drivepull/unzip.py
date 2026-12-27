@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
 
 from .drive import safe_name
-from .engine import fs_path, human_size
+from .engine import fs_path, human_size, replace_file
 
 TMP_SUFFIX = ".drivepull_unzip"
 CHUNK = 4 << 20
@@ -286,11 +286,11 @@ def extract(zip_path: str, stop: threading.Event | None = None,
             if len(tops) == 1:
                 top = next(iter(tops))
                 final = _unique(os.path.join(parent, top))
-                os.rename(fs_path(os.path.join(tmp, top)), fs_path(final))
+                replace_file(os.path.join(tmp, top), final, os.rename)
                 _rmtree(tmp)
             else:
                 final = _unique(os.path.join(parent, stem))
-                os.rename(fs_path(tmp), fs_path(final))
+                replace_file(tmp, final, os.rename)
         except BaseException as e:
             _rmtree(tmp)
             if isinstance(e, OSError):

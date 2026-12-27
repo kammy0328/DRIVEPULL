@@ -199,6 +199,7 @@ class PlayerDialog(QDialog):
             self._mbps = 0
         self._base_info = " · ".join(parts)
         self.info_lbl.setText(self._base_info)
+        self.pick.setEnabled(True)
         self.pick.blockSignals(True)
         self.pick.setChecked(tree_item.checkState(0) == Qt.Checked)
         self.pick.blockSignals(False)
@@ -213,6 +214,13 @@ class PlayerDialog(QDialog):
         self.player.setSource(QUrl(self.url))
         self.player.play()
         self._rate_timer.start()
+
+    def detach(self):
+        """목록을 새로 불러와서 재생 중인 항목의 줄이 없어짐: 이전·다음, 다운로드에 포함을 끈다."""
+        self.tree_item = None
+        self.playlist = []
+        for b in (self.prev_btn, self.next_btn, self.pick):
+            b.setEnabled(False)
 
     def _index(self) -> int:
         try:

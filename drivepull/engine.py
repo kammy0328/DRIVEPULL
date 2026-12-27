@@ -41,6 +41,8 @@ SYNC_INTERVAL = 3.0        # NAS 에 받을 때: 이 간격으로 "여기까지�
 REWIND = 16 << 20          # 저장 위치가 끊겼다가 이어받을 때 구간마다 이만큼은 다시 받음
 SMALL_FILE = 32 << 20      # 이 크기까지는 "작은 파일": 나누지 않고 요청 하나로 받고, 큰 파일과 따로 여러 개를 동시에 받음
 ANON_SMALL = 4             # 로그인 없이 받을 때 동시에 받는 작은 파일 수 (구글이 로그인 없는 요청을 더 쉽게 막음)
+SETTLE = 60.0              # 저장한 지 이만큼(초) 지난 데이터는 디스크에 실제로 적혔다고 봄 (Windows 는 모아 뒀다가 몇 초 뒤에 씀)
+RENAME_WAITS = (0.1, 0.2, 0.4, 0.8, 1.5, 2.0) if sys.platform == "win32" else ()   # 백신·탐색기가 파일을 잠깐 잡고 있을 때
 PER_CONN_RATE = 2 << 20    # 속도 제한 중에는 연결 하나가 최소 이만큼(초당 2MB)은 받도록 연결 수를 줄임
 
 
@@ -59,6 +61,22 @@ class NetworkError(DownloadError):
 
 class StorageError(DownloadError):
     """저장 위치(NAS, 외장 디스크)에 잠깐 닿지 않음. 받은 부분은 두고 다시 연결되면 자동으로 이어받는다."""
+
+
+class NoRange(DownloadError):
+    """서버가 구간 요청을 무시하고 파일 전체를 보냄: 연결 하나로 처음부터 받아야 함."""
+
+
+class Corrupt(DownloadError):
+    """다 받았는데 드라이브의 검사값과 다름 (받다가 손상됐거나, 목록을 읽은 뒤 드라이브의 파일이 바뀜)."""
+
+
+class SourceChanged(DownloadError):
+    """목록을 읽은 뒤 드라이브의 파일이 바뀜 (크기가 다름)."""
+
+    def __init__(self, size: int):
+        super().__init__("원본 파일이 바뀌었습니다")
+        self.size = size
 
 
 # 기다려도 해결되지 않는 저장 오류 (사람이 고쳐야 함)
@@ -289,6 +307,22 @@ def _win_set_eof(fh, size: int) -> bool:
         return bool(k32.SetFilePointerEx(h, size, None, 0)) and bool(k32.SetEndOfFile(h))
     except Exception:  # noqa: BLE001
         return False
+
+
+def boot_time() -> float:
+    """이 PC 가 켜진 시각. 다르면 그 사이에 PC 가 다시 켜진 것."""
+    return time.time() - time.monotonic()
+
+
+def replace_file(src: str, dst: str, move: Callable = os.replace) -> None:
+    """이름 바꾸기 (폴더는 move=os.rename). Windows 는 방금 닫은 파일을 백신이나 탐색기가 잠깐 잡고 있으면 거절하므로 잠시 다시 해 본다."""
+    for wait in RENAME_WAITS:
+        try:
+            move(fs_path(src), fs_path(dst))
+            return
+        except PermissionError:
+            time.sleep(wait)
+    move(fs_path(src), fs_path(dst))
 
 
 def preallocate(path: str, size: int) -> bool:
@@ -562,7 +596,12 @@ class SegmentedDownload:
         self._settle_until = 0.0
         self._best_rate = 0.0
         self._fast = True           # 처음엔 두 배씩 늘린다
-        self.stop = stop
+        self.stop = stop                    # 밖에서 멈추라고 함 (일시정지, 취소, 앱 종료)
+        self._abort = threading.Event()     # 안에서 난 오류로 모든 연결을 멈춤 (stop 과 섞이면 다른 방법으로 다시 받을 수 없음)
+        self._marks: list[tuple[float, list]] = []     # (시각, 그때까지 받은 위치): 정전에 대비해 1분 전 위치를 함께 기록
+        self._state_cost = 0.0
+        self.known: Callable[[Task], bool] = lambda t: False   # 저장 위치의 파일이 전에 받은 그 파일이 맞는지 (기록으로 확인)
+        self.comparing = False              # 이미 있는 파일과 내용을 비교하는 중 (다운로드 칸을 차지함)
         self.status_cb = status_cb or (lambda s: None)
         self.lock = threading.Lock()
         self.segs: list[_Seg] = []
@@ -611,8 +650,18 @@ class SegmentedDownload:
         except OSError as e:
             # 잠깐 못 읽는 것일 수 있다 (NAS 가 막 다시 붙는 중). 받은 부분을 버리고 처음부터 받지 않도록 다시 시도하게 함
             raise storage_error(e, "받던 파일의 기록을 읽을 수 없습니다")
-        if st.get("size") != size or st.get("id") != self._content_id():
+        if not isinstance(st, dict) or st.get("size") != size or st.get("id") != self._content_id():
             return False
+        safe = segs = st.get("segments")
+        if not self.sync and not st.get("flushed") and "boot" in st:
+            safe = st.get("old")
+            if abs(st["boot"] - boot_time()) > 120:
+                # 받는 도중에 PC 가 꺼졌다 켜짐 (정전, 블루스크린): 마지막에 받은 부분은 디스크에 적히지 않았을 수 있다.
+                # 그대로 이어받으면 그 자리가 0 으로 채워진 채 남으므로, 확실히 적힌 1분 전 위치부터 다시 받는다.
+                if not safe:
+                    return False
+                log.info("PC 가 갑자기 꺼졌던 파일: 마지막 1분치를 다시 받음: %s", self.task.name)
+                segs = safe
         try:
             if os.path.getsize(fs_path(self.task.part_path)) != size:
                 return False
@@ -620,18 +669,31 @@ class SegmentedDownload:
             return False
         except OSError as e:
             raise storage_error(e, "받던 파일을 읽을 수 없습니다")
-        self.segs = [_Seg(a, b, p) for a, b, p in st["segments"]]
+        try:
+            self.segs = [_Seg(int(a), int(b), int(p)) for a, b, p in segs]
+        except (TypeError, ValueError):
+            self.segs = []
+            return False
+        if safe:
+            self._marks = [(float("-inf"), [list(x) for x in safe])]
         if self.task.rewind:
             # 저장 위치가 끊겨서 멈췄던 파일: 끊기는 순간 적히지 못한 부분이 있을 수 있어서 구간 끝을 조금씩 다시 받음
             for sg in self.segs:
                 sg.pos = max(sg.start, sg.pos - REWIND)
         return True
 
-    def _save_state(self) -> None:
+    def _save_state(self, flushed: bool = False) -> None:
+        """flushed: 지금까지 받은 게 디스크에 실제로 적힌 걸 확인했음 (멈출 때)."""
         if self.lost:
             return
         with self.lock:
             segs = [[s.start, s.end, min(s.pos, s.end + 1)] for s in self.segs]
+        now = time.monotonic()
+        if not self._marks or now - self._marks[-1][0] >= 10:
+            self._marks.append((now, segs))
+        while len(self._marks) > 1 and now - self._marks[1][0] >= SETTLE:
+            self._marks.pop(0)
+        old = self._marks[0][1] if now - self._marks[0][0] >= SETTLE else None
         if self._sync_fh is not None:
             began = time.monotonic()
             try:
@@ -643,14 +705,30 @@ class SegmentedDownload:
             self._sync_cost = time.monotonic() - began
             self.syncs += 1
             self.sync_max = max(self.sync_max, self._sync_cost)
-        st = {"id": self._content_id(), "size": self.size, "segments": segs}
+        st = {"id": self._content_id(), "size": self.size, "segments": segs, "boot": boot_time(), "old": old}
+        if flushed:
+            st["flushed"] = True
         tmp = self.task.state_path + ".tmp"
+        began = time.monotonic()
         try:
             with open(fs_path(tmp), "w", encoding="utf-8") as f:
                 json.dump(st, f)
+                if not self.sync:
+                    f.flush()
+                    os.fsync(f.fileno())     # 이름만 바뀌고 내용이 안 적힌 채 정전되면 기록이 통째로 사라짐
             os.replace(fs_path(tmp), fs_path(self.task.state_path))
         except OSError:
             pass
+        self._state_cost = time.monotonic() - began
+
+    def _flush_part(self) -> bool:
+        """받은 데이터를 디스크에 실제로 적게 한다."""
+        try:
+            with open(fs_path(self.task.part_path), "r+b") as f:
+                os.fsync(f.fileno())
+            return True
+        except OSError:
+            return False
 
     def _clear_state(self) -> None:
         for p in (self.task.state_path, self.task.state_path + ".tmp"):
@@ -678,12 +756,23 @@ class SegmentedDownload:
             return new
 
     def _halted(self) -> bool:
-        return self.stop.is_set()
+        return self.stop.is_set() or self._abort.is_set()
 
     def _fail(self, e: BaseException) -> None:
-        if self.fatal is None:
-            self.fatal = e
-        self.stop.set()
+        with self.lock:
+            if self.fatal is None:
+                self.fatal = e
+        self._abort.set()
+
+    def wait(self, sec: float) -> bool:
+        """sec 초 기다린다. 그 사이에 멈추라고 하거나 다른 연결에서 오류가 나면 바로 돌아온다. 멈춰야 하면 True."""
+        end = time.monotonic() + sec
+        while not self._halted():
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self.stop.wait(min(0.2, left))
+        return True
 
     def _should_retire(self) -> bool:
         """자동 조절로 목표 연결 수가 줄면 남는 연결은 지금 구간을 반납하고 빠진다."""
@@ -712,16 +801,18 @@ class SegmentedDownload:
                 try:
                     resp = self._take_prefetch(seg) or self.source.open(sess, seg.pos, seg.end)
                     try:
+                        if resp.status_code == 200:
+                            raise NoRange("서버가 구간 다운로드를 지원하지 않습니다")
                         if resp.status_code != 206:
-                            raise DownloadError("서버가 구간 다운로드를 지원하지 않습니다")
+                            raise DownloadError(f"서버 응답 {resp.status_code}")
                         cr = resp.headers.get("Content-Range", "")
                         if not cr.startswith(f"bytes {seg.pos}-"):
                             raise TransientError(f"잘못된 Content-Range: {cr}")
                         total = _range_total(cr)
                         if total is not None and self.size is not None and total != self.size:
-                            self._clear_state()
-                            raise DownloadError("원본 파일 크기가 바뀌었습니다. 다시 시도하면 처음부터 받습니다")
+                            raise SourceChanged(total)
                         mark = time.perf_counter()
+                        empty = True
                         for chunk in resp.iter_content(CHUNK):
                             got = time.perf_counter()
                             if self._halted():
@@ -731,6 +822,7 @@ class SegmentedDownload:
                                 break
                             if not chunk:
                                 continue
+                            empty = False
                             with self.lock:
                                 allowed = seg.end - seg.pos + 1
                                 pos = seg.pos
@@ -750,8 +842,10 @@ class SegmentedDownload:
                                 self.disk_time += wrote - got
                             attempt = 0
                             if self.limiter is not None:
-                                self.limiter.take(len(data), self.stop)
+                                self.limiter.take(len(data), self)
                             mark = time.perf_counter()
+                        if empty and not retire and not self._halted() and seg.remaining > 0:
+                            raise TransientError("빈 응답")      # 쉬지 않고 계속 다시 요청하지 않게
                     finally:
                         resp.close()
                 except DownloadError as e:
@@ -772,8 +866,7 @@ class SegmentedDownload:
                     if attempt > self.max_retry:
                         self._fail(net_error(e))
                         return False
-                    wait = getattr(e, "wait", None) or min(30.0, 1.5 ** attempt) + random.random()
-                    self.stop.wait(wait)
+                    self.wait(getattr(e, "wait", None) or min(30.0, 1.5 ** attempt) + random.random())
         finally:
             with self.lock:
                 seg.active = False
@@ -827,6 +920,8 @@ class SegmentedDownload:
             try:
                 resp, first = (first, None) if first is not None else (self.source.open(sess, None, None), None)
                 try:
+                    if resp.status_code >= 400:
+                        raise TransientError(f"서버 응답 {resp.status_code}")
                     with open(fs_path(self.task.part_path), "wb") as fh:
                         for chunk in resp.iter_content(CHUNK):
                             if self._halted():
@@ -861,6 +956,7 @@ class SegmentedDownload:
         size = self.size
         check = bool(t.md5 and t.source.get("verify", True))
         attempt = 0
+        other = -1              # 지난번 응답이 알려준 다른 크기
         while True:
             sess = self.sessions.get() if self.sessions is not None else make_session()
             reuse = False
@@ -871,6 +967,13 @@ class SegmentedDownload:
                 try:
                     if resp.status_code not in (200, 206):
                         raise TransientError(f"서버 응답 {resp.status_code}")
+                    cl = resp.headers.get("Content-Length", "")
+                    if resp.status_code == 200 and cl.isdigit() and int(cl) != size \
+                            and not resp.headers.get("Content-Encoding"):
+                        if int(cl) == other:            # 다시 물어봐도 같은 크기: 드라이브의 파일이 바뀐 것
+                            raise SourceChanged(other)
+                        other = int(cl)
+                        raise TransientError(f"크기가 다름 ({cl}/{size})")
                     try:
                         fh = open(fs_path(t.part_path), "wb")
                     except OSError as e:
@@ -908,6 +1011,8 @@ class SegmentedDownload:
                 reuse = True
             except _WriteFailed as w:
                 raise storage_error(w.err)      # 저장 쪽 오류: 공간 부족이면 오류, NAS 끊김이면 기다렸다가 다시
+            except SourceChanged:
+                raise
             except (TransientError, requests.RequestException, OSError) as e:
                 self._single_done = 0
                 if getattr(e, "throttle", False):
@@ -969,17 +1074,26 @@ class SegmentedDownload:
         if not resumed and not t.source.get("force") and os.path.exists(fs_path(t.dest)) \
                 and not os.path.exists(fs_path(t.part_path)) \
                 and os.path.getsize(fs_path(t.dest)) == size:
-            if first is not None:
-                first.close()
-            self.skipped = True
-            self._single_done = size
-            return True
+            same = self._same_as_existing()
+            if same is None:                # 비교하는 중에 멈춤
+                if first is not None:
+                    first.close()
+                return False
+            if same:
+                if first is not None:
+                    first.close()
+                self.skipped = True
+                self._single_done = size
+                return True
 
         if size == 0:
             if first is not None:
                 first.close()
             open(fs_path(t.part_path), "wb").close()
             return self._finish()
+
+        if resumed and self.done_bytes() >= size:
+            return self._finish()           # 다 받아 둔 파일 (검증·옮기기만 남음)
 
         try:
             self.space_check(t)
@@ -1028,8 +1142,7 @@ class SegmentedDownload:
                 self._sync_fh = open(fs_path(t.part_path), "r+b", buffering=0)
             self._spawn(workers, min(self.target, self._cap_seen))
             last_save = time.monotonic()
-            while any(w.is_alive() for w in workers):
-                alive = [w for w in workers if w.is_alive()]
+            while alive := [w for w in workers if w.is_alive()]:      # 한 번만 확인 (두 번 보면 그 사이에 다 끝나 있을 수 있음)
                 alive[0].join(0.25)
                 now = time.monotonic()
                 if self.auto and not self._halted():
@@ -1037,11 +1150,16 @@ class SegmentedDownload:
                 elif not self._halted():
                     self._follow_cap(workers)
                 # NAS 는 확인(동기화)이 오래 걸리면 그만큼 드물게
-                every = STATE_SAVE_INTERVAL if not self.sync else min(15.0, max(SYNC_INTERVAL, self._sync_cost * 10))
+                every = min(10.0, max(STATE_SAVE_INTERVAL, self._state_cost * 50)) if not self.sync \
+                    else min(15.0, max(SYNC_INTERVAL, self._sync_cost * 10))
                 if now - last_save >= every:
                     self._save_state()
                     last_save = time.monotonic()
-            self._save_state()
+            if self.sync or self.done_bytes() >= size:
+                self._save_state()
+            else:
+                # 멈춤: 받은 걸 디스크에 다 적어 두고 그렇게 표시 (나중에 PC 를 껐다 켜도 여기서부터 이어받음)
+                self._save_state(flushed=self._flush_part())
         finally:
             for w in workers:           # 저장 오류로 빠져나올 때도 연결이 파일을 놓을 때까지 기다림
                 w.join(5)
@@ -1056,11 +1174,45 @@ class SegmentedDownload:
                     self._prefetch[2].close()
                     self._prefetch = None
 
+        if isinstance(self.fatal, NoRange) and not self.stop.is_set():
+            # 구간 요청을 무시하는 서버: 연결 하나로 처음부터 받는다
+            self.fatal = None
+            self._abort.clear()
+            self._drop_part()
+            self.segs = []
+            t.note = "단일 연결 (서버가 구간 다운로드를 지원하지 않음)"
+            if not self._run_single():
+                return False
+            if self._single_done != size:
+                raise SourceChanged(self._single_done)
+            return self._finish()
         if self.fatal is not None:
             raise self.fatal
         if self.done_bytes() < size:
             return False  # 일시정지
         return self._finish()
+
+    def _same_as_existing(self) -> Optional[bool]:
+        """저장 위치에 이름과 크기가 같은 파일이 있을 때, 정말 같은 파일인지. 멈추면 None.
+        WAV, LUT, DPX·TIFF 는 내용이 달라도 크기가 똑같은 경우가 흔해서 크기만 보고 건너뛰면 예전 버전이 남는다."""
+        t = self.task
+        if not t.md5 or not t.source.get("verify", True) or self.known(t):
+            return True                     # 비교할 검사값이 없거나, 전에 이 앱으로 받은 바로 그 파일
+        self.comparing = True
+        try:
+            self.status_cb("verifying")
+            t.verify_bytes = 0
+            got = md5_file(t.dest, progress=lambda n: setattr(t, "verify_bytes", n), stop=self.stop)
+        finally:
+            self.comparing = False
+        if got is None:
+            return None
+        if got.lower() == t.md5.lower():
+            t.verified = True
+            return True
+        log.info("이름과 크기는 같지만 내용이 다른 파일이 있음, 새로 받음: %s", t.name)
+        self.status_cb("starting")
+        return False
 
     def _spawn(self, workers: list, n: int) -> None:
         for _ in range(max(0, n)):
@@ -1172,8 +1324,8 @@ class SegmentedDownload:
                 if got is None:
                     return False
                 if got.lower() != t.md5.lower():
-                    self._drop_part()
-                    raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
+                    self._reset()
+                    raise Corrupt("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
                 t.verified = True
             if sys.platform == "win32":
                 try:
@@ -1181,16 +1333,22 @@ class SegmentedDownload:
                         _set_sparse(f, False)
                 except OSError:
                     pass
-            if self.sync:
+            if self.sync or (t.size or 0) > SMALL_FILE:
                 with open(fs_path(t.part_path), "r+b") as f:
-                    os.fsync(f.fileno())        # 다 받았다고 하기 전에 NAS 에 끝까지 적혔는지 확인
+                    os.fsync(f.fileno())        # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인
             dest = unique_path(t.dest)
-            os.replace(fs_path(t.part_path), fs_path(dest))
+            replace_file(t.part_path, dest)
         if dest != t.dest:
             t.note = f"같은 이름이 있어 {os.path.basename(dest)} 로 저장"
             t.dest = dest
         self._clear_state()
         return True
+
+    def _reset(self) -> None:
+        """받은 걸 모두 버림: 다시 하면 처음부터."""
+        self._drop_part()
+        self.segs = []
+        self._single_done = 0
 
     def _drop_part(self) -> None:
         try:
@@ -1239,9 +1397,9 @@ class SegmentedDownload:
                 raise OSError("옮긴 파일의 크기가 다름")
             if h is not None and h.hexdigest().lower() != t.md5.lower():
                 drop_tmp()
-                self._drop_part()
-                raise DownloadError("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
-            os.replace(fs_path(tmp), fs_path(dest))
+                self._reset()
+                raise Corrupt("MD5 불일치: 파일이 손상되어 처음부터 다시 받아야 합니다")
+            replace_file(tmp, dest)
         except OSError as e:
             drop_tmp()
             err = storage_error(e)
@@ -1272,6 +1430,52 @@ class _Job:
         return self.task.size or 0
 
 
+class Listing:
+    """여러 파일이 저장 위치에 이미 있는지 (크기). 한 폴더에 여러 개를 저장할 땐 폴더를 한 번만 읽는다.
+    NAS 는 파일마다 물어보면 왕복 시간이 쌓이고, 꺼져 있으면 파일마다 수십 초씩 기다리게 된다."""
+
+    def __init__(self, paths):
+        self.count: dict[str, int] = {}
+        for p in paths:
+            d = os.path.dirname(p)
+            self.count[d] = self.count.get(d, 0) + 1
+        self.dirs: dict[str, dict] = {}
+        self.one: dict[str, Optional[int]] = {}
+        self.dead: set[str] = set()         # 닿지 않는 드라이브
+
+    def size(self, path: str) -> Optional[int]:
+        """그 경로에 있는 파일의 크기. 없거나 알 수 없으면 None."""
+        folder, name = os.path.split(path)
+        drive = os.path.splitdrive(os.path.abspath(path))[0]
+        if drive and drive in self.dead:
+            return None
+        if folder not in self.dirs and self.count.get(folder, 0) < 4:
+            if path not in self.one:
+                self.one[path] = None
+                try:
+                    self.one[path] = os.path.getsize(fs_path(path))
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError:
+                    self.dead.add(drive)
+            return self.one[path]
+        if folder not in self.dirs:
+            got: dict[str, int] = {}
+            try:
+                with os.scandir(fs_path(folder or ".")) as it:
+                    for e in it:
+                        try:
+                            got[os.path.normcase(e.name)] = e.stat().st_size
+                        except OSError:
+                            continue
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                self.dead.add(drive)
+            self.dirs[folder] = got
+        return self.dirs[folder].get(os.path.normcase(name))
+
+
 # ---------------------------------------------------------------- manager
 class DownloadManager:
     """다운로드 큐. UI는 tasks 를 주기적으로 읽어서 화면을 갱신한다."""
@@ -1299,6 +1503,8 @@ class DownloadManager:
         self._unzip_again: set[str] = set()   # 지난번에 압축을 풀다가 앱이 꺼진 작업: 켜지면 이어서 풂
         self.anonymous: Callable[[], bool] = lambda: False    # 로그인 없이 받는 중인지 (Service 가 알려줌)
         self.limiter = RateLimiter(lambda: max(0, int(getattr(self.settings, "speed_limit_mb", 0) or 0)) * 1e6)
+        self.known: Callable[[Task], bool] = lambda t: False  # 저장 위치에 있는 파일이 전에 받은 바로 그 파일인지 (Service 가 알려줌)
+        self._closing = False             # 앱을 끄는 중: 더는 새로 시작하지 않음
         self._quit = threading.Event()
         self._wake = threading.Event()
         self._dirty = False
@@ -1310,6 +1516,10 @@ class DownloadManager:
         """목록에 넣는다. 돌려주는 값: 새로 넣었거나 다시 시작시킨 개수."""
         n = 0
         again = []
+        tasks = list(tasks)
+        disk = Listing(t.dest for t in tasks)       # 폴더를 한 번씩만 읽음 (NAS 는 파일마다 물어보면 화면이 멈춤)
+        for t in tasks:
+            disk.size(t.dest)       # 잠그기 전에 미리 읽어 둠 (느린 NAS 를 읽는 동안 다른 다운로드가 멈추지 않게)
         with self.lock:
             # 저장 경로가 같은 작업 (Windows 는 대소문자를 구분하지 않음). 임시 파일을 같이 쓰게 되면 파일이 망가진다.
             taken = {os.path.normcase(t.dest): t for t in self.tasks if t.status not in ("done", "skipped")}
@@ -1319,11 +1529,14 @@ class DownloadManager:
                 key = os.path.normcase(t.dest)
                 other = taken.get(key)
                 if other is None and (key, t.source.get("id")) in got and not t.source.get("force") \
-                        and t.size is not None and os.path.exists(fs_path(t.dest)) \
-                        and os.path.getsize(fs_path(t.dest)) == t.size:
+                        and t.size is not None and disk.size(t.dest) == t.size:
                     continue         # 이미 다 받아서 목록에 있는 파일: 같은 줄을 또 만들지 않음
                 if other is not None and other.source.get("id") == t.source.get("id"):
                     # 같은 파일을 또 추가함: 멈춰 있던 거면 다시 시작
+                    if other.uid in self._running and self._want.get(other.uid) in ("remove", "cancel", "pause"):
+                        self._want[other.uid] = "resume"     # 방금 삭제·취소·일시정지를 눌러서 멈추는 중: 멈추자마자 다시 받음
+                        n += 1
+                        continue
                     if other.status not in ("paused", "error", "canceled"):
                         continue
                     changed = (t.source.get("force") or t.size != other.size
@@ -1343,13 +1556,14 @@ class DownloadManager:
                     root, ext = os.path.splitext(t.dest)
                     i = 1
                     while (os.path.normcase(f"{root} ({i}){ext}") in taken
-                           or os.path.exists(fs_path(f"{root} ({i}){ext}"))):
+                           or disk.size(f"{root} ({i}){ext}") is not None):
                         i += 1
                     t.dest = f"{root} ({i}){ext}"
                     t.note = f"같은 이름의 다른 파일이 받는 중이라 {os.path.basename(t.dest)} 로 저장"
                     key = os.path.normcase(t.dest)
-                if not t.source.get("force") and os.path.exists(fs_path(t.dest)) and t.size is not None \
-                        and os.path.getsize(fs_path(t.dest)) == t.size:
+                if not t.source.get("force") and t.size is not None and disk.size(t.dest) == t.size \
+                        and (not t.md5 or not self.settings.verify_md5 or self.known(t)):
+                    # 검사값을 아는 파일은 여기서 건너뛰지 않고, 시작할 때 내용까지 같은지 비교한다 (_same_as_existing)
                     t.status = "skipped"
                     t.done_bytes = t.size
                 else:
@@ -1380,7 +1594,8 @@ class DownloadManager:
                 if not t:
                     continue
                 if uid in self._running:
-                    self._want[uid] = "pause"
+                    if self._want.get(uid) not in ("remove", "cancel"):
+                        self._want[uid] = "pause"
                     self._running[uid][1].set()
                 elif t.status in ("queued",) + PARKED:
                     t.status = "paused"
@@ -1393,6 +1608,10 @@ class DownloadManager:
             found = self._pick(uids)
             for uid in uids:
                 t = found.get(uid)
+                if t and uid in self._running:
+                    if self._want.get(uid) == "pause":
+                        self._want[uid] = "resume"      # 아직 멈추는 중: 멈추자마자 다시 시작
+                    continue
                 if t and t.status in ("paused", "error", "canceled") + PARKED:
                     if t.status == "canceled":
                         t.done_bytes = 0
@@ -1571,8 +1790,10 @@ class DownloadManager:
                     break
                 except FileNotFoundError:
                     break
-                except OSError:
+                except PermissionError:
                     time.sleep(0.2)
+                except OSError:            # 저장 위치에 닿지 않음 (NAS 꺼짐): 다시 해 봐야 오래 멈춰 있기만 함
+                    break
 
     # ---- 저장/복원
     def save_queue(self) -> None:
@@ -1585,6 +1806,8 @@ class DownloadManager:
                 again = self._resume_next | set(self.interrupted)
                 data = []
                 for t in self.tasks:
+                    if self._want.get(t.uid) == "remove":
+                        continue            # 지우는 중인 작업은 다음에 켰을 때 되살아나지 않게
                     d = t.to_dict()
                     if t.uid in again and d["status"] == "paused":
                         d["status"] = "queued"
@@ -1620,59 +1843,70 @@ class DownloadManager:
 
     # ---- 스케줄러
     def _loop(self) -> None:
-        last_stat = time.monotonic()
-        last_save = time.monotonic()
+        self._last_stat = self._last_save = time.monotonic()
+        told = ""
         while not self._quit.is_set():
             self._wake.wait(0.25)
             self._wake.clear()
             if self._quit.is_set():
                 break
-            now = time.monotonic()
-            with self.lock:
-                wall = time.time()
-                for t in self.tasks:
-                    if t.status in PARKED and t.retry_at and wall >= t.retry_at and not self.hold:
-                        t.status = "queued"
-                        t.retry_at = 0.0
-                        self._dirty = True
-                for t in self.tasks if self._urgent and not self.hold else ():
-                    if t.uid in self._urgent and t.status == "queued" and t.uid not in self._running:
-                        self._start(t, self._is_small(t))
-                if self._urgent:
-                    self._urgent &= {t.uid for t in self.tasks if t.status == "queued"}
-                self.pacer.tick(now)
-                live = self._pick(self._running) if self._running else {}
-                if not self.hold:
-                    self._start_queued(now, live)
-                    if self._unzip_again:
-                        again, self._unzip_again = self._unzip_again, set()
-                        for t in self._pick(again).values():
-                            t.unzip_todo = False
-                            if self.wants_unzip(t):
-                                self.unzip([t.uid], manual=False)
-                dt = now - last_stat
-                if dt >= 0.5:
-                    for uid, (_, _, holder) in self._running.items():
-                        t = live.get(uid) or self.get(uid)
-                        dl: SegmentedDownload | None = holder[0] if holder else None
-                        if not t or dl is None:
-                            continue
-                        c = dl.counter + dl.moved
-                        prev = holder[1]
-                        holder[1] = c
-                        net, disk = dl.net_time, dl.disk_time
-                        dn, dd = net - holder[2], disk - holder[3]
-                        holder[2], holder[3] = net, disk
-                        if dn + dd > 0.05:
-                            t.disk_wait = t.disk_wait * 0.7 + (dd / (dn + dd)) * 0.3
-                        inst = (c - prev) / dt
-                        t.speed = inst if t.speed == 0 else t.speed * 0.6 + inst * 0.4
-                        t.done_bytes = dl.done_bytes()
-                        t.connections = dl.active_workers - dl._retiring
-                    last_stat = now
-            if self._dirty or (self._running and now - last_save > 5):    # 받는 게 없을 땐 디스크에 쓰지 않음
-                self.save_queue()
-                last_save = now
+            try:
+                self._step()
+            except Exception as e:  # noqa: BLE001  여기서 스레드가 죽으면 앱을 다시 켤 때까지 아무것도 받지 않는다
+                if repr(e) != told:
+                    told = repr(e)
+                    log.error("스케줄러 오류 (계속 진행)", exc_info=e)
+                self._quit.wait(1.0)
+
+    def _step(self) -> None:
+        last_stat, last_save = self._last_stat, self._last_save
+        now = time.monotonic()
+        with self.lock:
+            go = not self.hold and not self._closing
+            wall = time.time()
+            for t in self.tasks:
+                if t.status in PARKED and t.retry_at and wall >= t.retry_at and go:
+                    t.status = "queued"
+                    t.retry_at = 0.0
+                    self._dirty = True
+            for t in self.tasks if self._urgent and go else ():
+                if t.uid in self._urgent and t.status == "queued" and t.uid not in self._running:
+                    self._start(t, self._is_small(t))
+            if self._urgent:
+                self._urgent &= {t.uid for t in self.tasks if t.status == "queued"}
+            self.pacer.tick(now)
+            live = self._pick(self._running) if self._running else {}
+            if go:
+                self._start_queued(now, live)
+                if self._unzip_again:
+                    again, self._unzip_again = self._unzip_again, set()
+                    for t in self._pick(again).values():
+                        t.unzip_todo = False
+                        if self.wants_unzip(t):
+                            self.unzip([t.uid], manual=False)
+            dt = now - last_stat
+            if dt >= 0.5:
+                for uid, (_, _, holder) in self._running.items():
+                    t = live.get(uid) or self.get(uid)
+                    dl: SegmentedDownload | None = holder[0] if holder else None
+                    if not t or dl is None:
+                        continue
+                    c = dl.counter + dl.moved
+                    prev = holder[1]
+                    holder[1] = c
+                    net, disk = dl.net_time, dl.disk_time
+                    dn, dd = net - holder[2], disk - holder[3]
+                    holder[2], holder[3] = net, disk
+                    if dn + dd > 0.05:
+                        t.disk_wait = t.disk_wait * 0.7 + (dd / (dn + dd)) * 0.3
+                    inst = (c - prev) / dt
+                    t.speed = inst if t.speed == 0 else t.speed * 0.6 + inst * 0.4
+                    t.done_bytes = dl.done_bytes()
+                    t.connections = dl.active_workers - dl._retiring
+                self._last_stat = now
+        if self._dirty or (self._running and now - last_save > 5):    # 받는 게 없을 땐 디스크에 쓰지 않음
+            self._last_save = now
+            self.save_queue()
 
     def _is_small(self, t: Task) -> bool:
         return bool(getattr(self.settings, "small_parallel", True)) and t.size is not None \
@@ -1696,8 +1930,9 @@ class DownloadManager:
         cap = self.small_cap()
         big = small = 0
         for uid, t in live.items():
-            if t.status in AFTER:       # 검증·옮기기·압축 풀기 중인 파일은 다운로드 칸을 차지하지 않음
-                continue
+            dl = self._running[uid][2][0]
+            if t.status in AFTER and not getattr(dl, "comparing", False):
+                continue                # 검증·옮기기·압축 풀기 중인 파일은 다운로드 칸을 차지하지 않음
             if uid in self._small:
                 small += 1
             else:
@@ -1740,7 +1975,13 @@ class DownloadManager:
             log.info("시작: %s (%s) → %s", t.name, human_size(t.size), t.dest)
         th = threading.Thread(target=self._run_task, args=(t, stop, holder, small), daemon=True)
         self._running[t.uid] = (th, stop, holder)
-        th.start()
+        try:
+            th.start()
+        except RuntimeError:            # 스레드를 더 만들 수 없음: 잠시 뒤 다시
+            self._running.pop(t.uid, None)
+            self._small.discard(t.uid)
+            t.status = "queued"
+            raise
 
     def _run_task(self, t: Task, stop: threading.Event, holder: list, small: bool = False) -> None:
         def set_status(s: str) -> None:
@@ -1751,6 +1992,7 @@ class DownloadManager:
         limited: Optional[BaseException] = None
         began, got0 = time.monotonic(), t.done_bytes
         dl = None
+        changed = relogin = redone = False
         try:
             src = self.source_factory(t)
             t.source["verify"] = bool(self.settings.verify_md5)
@@ -1764,11 +2006,36 @@ class DownloadManager:
                     dl.sync = False
                 dl.manager_wake = self._wake.set
                 dl.space_check = self._space_check
+                dl.known = self.known
                 holder[0] = dl
                 holder[1], holder[2], holder[3] = 0, 0.0, 0.0
                 try:
                     result = dl.run()
                     break
+                except SourceChanged as sc:
+                    # 목록을 읽은 뒤 드라이브에서 파일이 바뀜: 받던 건 버리고 바뀐 파일을 처음부터 받는다
+                    if changed:
+                        raise DownloadError("드라이브의 원본 파일이 계속 바뀌고 있습니다. 업로드가 끝난 뒤 다시 시도하세요")
+                    changed = True
+                    log.info("드라이브의 파일이 바뀜 (%s → %s), 처음부터 받음: %s",
+                             human_size(t.size), human_size(sc.size), t.name)
+                    self._delete_partial(t)
+                    t.size, t.md5, t.done_bytes = sc.size, None, 0
+                    small = small and sc.size <= SMALL_FILE
+                    t.status = "starting"
+                    src = self.source_factory(t)
+                    continue
+                except Corrupt:
+                    # 한 번은 자동으로 다시 받는다. 대기열에 오래 있던 파일은 그 사이 드라이브에서 바뀌었을 수 있어서 검사값도 새로 읽는다
+                    if redone or stop.is_set():
+                        raise
+                    redone = True
+                    log.warning("검사값이 다름, 처음부터 다시 받음: %s", t.name)
+                    old, t.md5, t.done_bytes = t.md5, None, 0
+                    t.status = "starting"
+                    src = self.source_factory(t)
+                    t.md5 = t.md5 or old
+                    continue
                 except QuotaExceeded as qe:
                     if self.quota_handler and self.settings.quota_copy_fallback \
                             and not t.source.get("copied_from"):
@@ -1785,6 +2052,14 @@ class DownloadManager:
                             continue
                     limited = qe
                     break
+                except DownloadError as de:
+                    # 받는 도중에 로그인이 만료됨: 공개 링크로 받을 수 있는 파일이면 멈추지 않고 그렇게 이어받는다
+                    if not getattr(de, "login", False) or relogin:
+                        raise
+                    relogin = True
+                    t.status = "starting"
+                    src = self.source_factory(t)
+                    continue
             t.done_bytes = dl.done_bytes()
             if dl.auto and dl._best_rate > 0 and (t.size or 0) >= 64 * MIN_SPLIT:
                 # 다음 파일은 이번에 찾은 값 근처에서 시작 (처음부터 다시 올라가지 않게)
@@ -1796,12 +2071,13 @@ class DownloadManager:
             err = e
             if isinstance(e, OSError) and not isinstance(e, requests.RequestException):
                 err = storage_error(e)      # 폴더 만들기, 파일 잡기, 이름 바꾸기 등에서 난 저장 오류
-            if dl is not None:
-                t.done_bytes = max(t.done_bytes, dl.done_bytes())
+            if dl is not None and dl.size is not None:
+                t.done_bytes = dl.done_bytes()
         finally:
             took = max(0.001, time.monotonic() - began)
             with self.lock:
                 want = self._want.pop(t.uid, None)
+                halted = want in ("pause", "resume") and stop.is_set()
                 self._running.pop(t.uid, None)
                 self._small.discard(t.uid)
                 t.speed = 0.0
@@ -1843,7 +2119,7 @@ class DownloadManager:
                     log.warning("%s, %d초 뒤 다시 (%d번째): %s (%s)",
                                 "저장 위치 끊김" if disk else "구글 요청 제한" if isinstance(err, Throttled)
                                 else "연결 끊김", wait, t.net_hits, t.name, t.error)
-                elif err is not None and not (want == "pause" and stop.is_set()):
+                elif err is not None and not halted:
                     t.status = "error"
                     t.error = str(err) or err.__class__.__name__
                     log.error("오류: %s (%s)", t.name, t.error,
@@ -1865,7 +2141,7 @@ class DownloadManager:
                              f", NAS 확인 {dl.syncs}번(최대 {dl.sync_max * 1000:.0f}ms)" if dl.syncs else "",
                              ", 압축 풂" if t.unzipped else "")
                 else:
-                    t.status = "paused"
+                    t.status = "queued" if want == "resume" else "paused"
                 self._dirty = True
             self._wake.set()
             if result:
@@ -1991,10 +2267,12 @@ class DownloadManager:
 
     def shutdown(self, timeout: float = 10.0) -> None:
         with self.lock:
+            self._closing = True        # 멈추는 동안 빈자리에 다음 파일이 시작되지 않게
             running = list(self._running.items())
             for uid, (_, stop, _) in running:
-                self._want[uid] = "pause"
-                self._resume_next.add(uid)
+                if self._want.get(uid) in (None, "resume"):      # 방금 누른 일시정지·취소·삭제는 그대로 지킴
+                    self._want[uid] = "pause"
+                    self._resume_next.add(uid)
                 stop.set()
         end = time.monotonic() + timeout
         for _, (th, _, _) in running:

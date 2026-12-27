@@ -401,7 +401,7 @@ class ThumbGrid(QWidget):
         m = self._meta.get(id(it))
         if m is None:
             files = list(it.walk_files())
-            m = self._meta[id(it)] = f"폴더 · 파일 {len(files):,}개 · {fmt_size(sum(f.size or 0 for f in files))}"
+            m = self._meta[id(it)] = "목록을 읽지 못함" if it.failed and not files else f"폴더 · 파일 {len(files):,}개 · {fmt_size(sum(f.size or 0 for f in files))}"
         return m
 
     def preview_of(self, folder):
