@@ -94,6 +94,8 @@ def test_two_names_for_one_file_on_a_mac(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def unplugged(monkeypatch):
+    if os.sep != "/":
+        pytest.skip("맥 경로")
     monkeypatch.setattr(D.sys, "platform", "darwin")
     monkeypatch.setattr(mac, "mounts", lambda: [("/", "apfs", True), ("/Volumes/SSD", "exfat", True),
                                                 ("/Volumes/NAS", "smbfs", False), ("/Volumes/NAS/안쪽", "smbfs", False)])
