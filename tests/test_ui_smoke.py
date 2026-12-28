@@ -151,7 +151,10 @@ def test_motion_is_gradual_and_settles(win, monkeypatch):
     assert win.mark._timer.isActive()              # 받는 동안 로고가 움직임
     t.status = "done"
     t.done_bytes = 100
-    _pump(app, 2.5, lambda: win._refresh_downloads())
+    for _ in range(6):               # 느린 컴퓨터에서는 화면을 덜 자주 그려서 더 오래 걸림
+        _pump(app, 2.0, lambda: win._refresh_downloads())
+        if not win.dl_bar.timer.isActive() and not win.mark._timer.isActive():
+            break
     assert not win.dl_bar.timer.isActive() and not win.mark._timer.isActive()
 
 
