@@ -1,0 +1,71 @@
+name: mac
+
+# 맥 앱을 만들고, dmg 에서 설치 → 실행 → 업데이트까지 실제로 해 본다. build.yml 에서 맥 종류마다 부른다
+on:
+  push:
+    branches: [mac-try]
+
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15-intel, arch: Intel }
+          - { os: macos-26, arch: AppleSilicon }
+          - { os: macos-15, arch: AppleSilicon }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DMG: DRIVEPULL_Mac_${{ matrix.arch }}.dmg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # PySide6 6.12 부터는 macOS 14 이상에서만 켜져서, 13 에서도 켜지는 마지막 버전을 쓴다
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q --prefer-binary "PySide6>=6.11,<6.12" -r requirements.txt pyinstaller pytest
+          pip list | grep -iE "pyside|pyinstaller|cryptography"
+
+      - name: Embed OAuth client (GitHub Secrets)
+        shell: python
+        env:
+          CID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          CSEC: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          import os
+          cid, sec = os.environ.get("CID", ""), os.environ.get("CSEC", "")
+          with open("drivepull/_client_config.py", "w", encoding="utf-8") as f:
+              f.write(f"CLIENT_ID = {cid!r}\nCLIENT_SECRET = {sec!r}\n")
+
+      - name: Build app
+        run: |
+          pyinstaller --noconfirm --log-level WARN installer/drivepull_mac.spec
+          tools/make_dmg.sh "$DMG"
+
+      - name: Install test
+        run: tools/mac_install_test.sh "dist/$DMG"
+
+      - name: UI screenshots
+        if: always()
+        run: |
+          mkdir -p shots
+          python tools/shots.py shots || true
+          cp /tmp/ui_selftest/window.png shots/app_window.png || true
+          cp /tmp/mac_screen.png shots/desktop.png || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-screenshots-${{ matrix.arch }}-${{ matrix.os }}
+          path: shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DRIVEPULL-mac-${{ matrix.arch }}-${{ matrix.os }}
+          path: dist/*.dmg
