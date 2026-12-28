@@ -24,10 +24,10 @@ def names(d):
             except OSError as e: err = errno.errorcode.get(e.errno, e.errno); break
         else: err = "-"
         print(f"   이름 한도 {label}: {best}자 ({len((ch*best).encode())}바이트) 다음은 {err}")
-def fs(d, label, big=2 << 30):
+def fs(d, label, big=2 << 30, nm=True):
     print(f"-- {label} {d}")
     m = max((m for m in mounts() if (d + "/").startswith(m[0].rstrip("/") + "/")), key=lambda m: len(m[0])); print("   ", m)
-    names(d)
+    if nm: names(d)
     p = os.path.join(d, "big")
     t = time.time(); f = open(p, "wb"); f.truncate(big); f.close(); t1 = time.time() - t
     st = os.stat(p); fd = os.open(p, os.O_RDWR)
@@ -56,19 +56,6 @@ def gone(d, unmount):
     tr("열린 파일에 쓰기", lambda: os.write(fd, b"y" * 100000)); tr("열린 파일 fsync", lambda: os.fsync(fd)); tr("열린 파일 FULLFSYNC", lambda: fcntl.fcntl(fd, 51)); tr("열린 파일 읽기", lambda: os.pread(fd, 10, 0)); tr("닫기", lambda: os.close(fd))
     tr("stat", lambda: os.stat(p)); tr("다시 열기", lambda: open(p, "r+b")); tr("새 파일", lambda: open(os.path.join(d, "n"), "wb")); tr("makedirs", lambda: os.makedirs(os.path.join(d, "x/y"), exist_ok=True)); tr("disk_usage", lambda: shutil.disk_usage(d))
     print("   폴더가 남아 있나:", os.path.exists(d), "마운트:", os.path.ismount(d))
-fs(work, "내장 APFS")
-print(sh("ls", "-ld", "/Volumes")[1], os.listdir("/Volumes"), "HD 링크:", [(x, os.path.islink("/Volumes/" + x), os.path.ismount("/Volumes/" + x)) for x in os.listdir("/Volumes")])
-rc, o = sh("diskutil", "info", "-plist", "/"); pl = plistlib.loads(o.encode()); print("SolidState", pl.get("SolidState"), pl.get("FilesystemType"))
-for kind in ("ExFAT", "HFS+", "APFS", "MS-DOS FAT32"):
-    img = os.path.join(work, kind.replace(" ", "").replace("+", "") + ".sparseimage"); vol = "DP" + kind[:2].upper()
-    print(sh("hdiutil", "create", "-size", "6g", "-type", "SPARSE", "-fs", kind, "-volname", vol, img)[1][-100:]); print(sh("hdiutil", "attach", img)[1][-120:])
-    d = "/Volumes/" + vol
-    if not os.path.isdir(d): print("   못 붙임", kind); continue
-    try:
-        fs(d, kind)
-        rc, o = sh("diskutil", "info", "-plist", d); print("   SolidState", plistlib.loads(o.encode()).get("SolidState"))
-        gone(d, lambda: sh("hdiutil", "detach", "-force", d)[1][-100:])
-    except Exception as e: print("   실패", repr(e))
 print("== SMB")
 share = "/Users/Shared/dpshare"; os.makedirs(share, exist_ok=True); os.chmod(share, 0o777)
 for c in (("sudo", "sysadminctl", "-addUser", "dpnas", "-fullName", "dpnas", "-password", "Dp-nas-12345", "-admin"), ("sudo", "launchctl", "enable", "system/com.apple.smbd"), ("sudo", "launchctl", "bootstrap", "system", "/System/Library/LaunchDaemons/com.apple.smbd.plist"), ("sudo", "sharing", "-a", share, "-S", "dpshare", "-s", "001", "-g", "001"), ("sudo", "pwpolicy", "-u", "dpnas", "-sethashtypes", "SMB-NT", "on"), ("sudo", "dscl", ".", "-passwd", "/Users/dpnas", "Dp-nas-12345")):
@@ -80,7 +67,7 @@ for u in ("//dpnas:Dp-nas-12345@localhost/dpshare", "//dpnas:Dp-nas-12345@127.0.
 if os.path.ismount(work + "/smb"):
     d = work + "/smb"
     try:
-        fs(os.path.realpath(d), "SMB", 1 << 30)
+        fs(os.path.realpath(d), "SMB", 1 << 30, False)
         gone(d, lambda: sh("sudo", "umount", "-f", d)[1])
         # 서버가 꺼졌을 때
         r = subprocess.run(["mount_smbfs", u, d], capture_output=True, text=True); print("  다시 붙이기", r.returncode, r.stderr)
