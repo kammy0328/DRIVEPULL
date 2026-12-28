@@ -45,6 +45,7 @@ SMALL_FILE = 32 << 20      # 이 크기까지는 "작은 파일": 나누지 않�
 ANON_SMALL = 4             # 로그인 없이 받을 때 동시에 받는 작은 파일 수 (구글이 로그인 없는 요청을 더 쉽게 막음)
 SETTLE = 60.0              # 저장한 지 이만큼(초) 지난 데이터는 디스크에 실제로 적혔다고 봄 (Windows 는 모아 뒀다가 몇 초 뒤에 씀)
 RENAME_WAITS = (0.1, 0.2, 0.4, 0.8, 1.5, 2.0) if sys.platform == "win32" else ()   # 백신·탐색기가 파일을 잠깐 잡고 있을 때
+STUCK = 10.0               # 저장이 이만큼(초) 끝나지 않으면 "저장 위치 응답 없음"으로 표시 (맥은 NAS 가 꺼지면 10분까지 붙잡혀 있음)
 PER_CONN_RATE = 2 << 20    # 속도 제한 중에는 연결 하나가 최소 이만큼(초당 2MB)은 받도록 연결 수를 줄임
 
 
@@ -627,6 +628,7 @@ class Task:
     connections: int = 0
     verify_bytes: int = 0
     was_active: bool = False  # 지난번 앱이 꺼질 때 받는 중이었음 (다시 켜면 이어받기)
+    disk_stuck: bool = False  # 저장 위치가 응답하지 않음
     disk_wait: float = 0.0    # 최근 몇 초 동안 연결들이 저장을 기다린 시간의 비율 (높으면 저장 위치가 병목)
 
     PERSIST = ("name", "dest", "source", "size", "md5", "uid", "status",
@@ -727,6 +729,7 @@ class SegmentedDownload:
         self.moved = 0              # 임시 폴더에서 저장 위치로 옮긴 바이트
         self.net_time = 0.0         # 연결들이 데이터를 기다린 시간 합
         self.disk_time = 0.0        # 연결들이 저장을 기다린 시간 합
+        self.storing: dict[int, float] = {}     # 지금 저장하는 중인 연결과 시작 시각
         self.fatal: Optional[BaseException] = None
         self.active_workers = 0
         self._single_done = 0
@@ -831,12 +834,15 @@ class SegmentedDownload:
         old = self._marks[0][1] if now - self._marks[0][0] >= SETTLE else None
         if self._sync_fh is not None:
             began = time.monotonic()
+            self.storing[0] = time.perf_counter()
             try:
                 flush_file(self._sync_fh.fileno(), True)     # 여기까지 받은 건 NAS(외장 디스크)에 확실히 적힘
             except OSError as e:
                 self.lost = True
                 self._fail(storage_error(e, opened=True))
                 return
+            finally:
+                self.storing.pop(0, None)
             self._sync_cost = time.monotonic() - began
             self.syncs += 1
             self.sync_max = max(self.sync_max, self._sync_cost)
@@ -933,6 +939,7 @@ class SegmentedDownload:
         """구간을 받는다. 연결을 줄여야 해서 중간에 빠지면 True."""
         attempt = 0
         retire = False
+        me = threading.get_ident()
         try:
             while seg.remaining > 0 and not self._halted() and not retire:
                 try:
@@ -966,11 +973,14 @@ class SegmentedDownload:
                             if allowed <= 0:
                                 break
                             data = chunk[:allowed]
+                            self.storing[me] = got
                             try:
                                 fh.seek(pos)
                                 write_all(fh, data)
                             except OSError as e:
                                 raise _WriteFailed(e)
+                            finally:
+                                self.storing.pop(me, None)
                             wrote = time.perf_counter()
                             with self.lock:
                                 seg.pos = min(seg.pos + len(data), seg.end + 1) if seg.pos == pos else seg.pos
@@ -1123,10 +1133,13 @@ class SegmentedDownload:
                                 break
                             if not chunk:
                                 continue
+                            self.storing[1] = got
                             try:
                                 fh.write(chunk)
                             except OSError as e:
                                 raise _WriteFailed(e)
+                            finally:
+                                self.storing.pop(1, None)
                             wrote = time.perf_counter()
                             if h is not None:
                                 h.update(chunk)
@@ -2133,6 +2146,11 @@ class DownloadManager:
                     if dn + dd > 0.05:
                         t.disk_wait = t.disk_wait * 0.7 + (dd / (dn + dd)) * 0.3
                     inst = (c - prev) / dt
+                    first = min(list(getattr(dl, "storing", {}).values()), default=None)
+                    stuck = first is not None and time.perf_counter() - first > STUCK
+                    if stuck and not t.disk_stuck:
+                        log.warning("저장 위치가 %.0f초째 응답하지 않음: %s", STUCK, t.dest)
+                    t.disk_stuck = stuck
                     t.speed = inst if t.speed == 0 else t.speed * 0.6 + inst * 0.4
                     t.done_bytes = dl.done_bytes()
                     t.connections = dl.active_workers - dl._retiring
@@ -2324,6 +2342,7 @@ class DownloadManager:
                 t.speed = 0.0
                 t.connections = 0
                 t.disk_wait = 0.0
+                t.disk_stuck = False
                 if want == "remove":
                     if not result:
                         self._wipe([t])

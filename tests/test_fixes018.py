@@ -249,3 +249,29 @@ def test_external_disk_is_recorded_only_after_it_is_written(server, tmp_path, mo
     Handler.delay = 0.02
     dl = E.SegmentedDownload(task(tmp_path), Src(server), 4, threading.Event())
     assert dl.sync and not dl.remote and dl.run() is True and dl.syncs >= 1
+
+
+def test_stuck_storage_is_noticed(server, tmp_path, monkeypatch):  # noqa: F811
+    """저장이 끝나지 않고 붙잡혀 있으면(꺼진 NAS) 속도 0 으로만 보이지 않고 이유를 알려준다."""
+    monkeypatch.setattr(E, "STUCK", 0.5)
+    gate = threading.Event()
+    real = E.write_all
+    monkeypatch.setattr(E, "write_all", lambda fh, d: (gate.wait(20), real(fh, d))[1])
+    m = DownloadManager(S(), lambda t: Src(server), None)
+    t = task(tmp_path)
+    m.add([t])
+    assert wait(lambda: t.disk_stuck, 10)
+    gate.set()
+    assert wait(lambda: t.status == "done") and not t.disk_stuck and open(t.dest, "rb").read() == DATA
+    m.shutdown()
+
+
+def test_stuck_storage_is_shown(win):
+    t = Task(name="a.mov", dest="/x/a.mov", size=1000, source={"id": "a"}, status="downloading", disk_stuck=True)
+    win.svc.manager.tasks.append(t)
+    win._refresh_downloads()
+    row = win.dl.topLevelItem(0)
+    assert row.text(5) == "저장 위치 응답 없음" and "연결을 확인" in row.toolTip(5)
+    t.disk_stuck = False
+    win._refresh_downloads()
+    assert "응답 없음" not in row.text(5)

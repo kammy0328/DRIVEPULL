@@ -1711,7 +1711,7 @@ class MainWindow(QMainWindow):
                 moving[t.uid] = (prog, t.status)
             # 안 바뀐 줄은 건너뜀 (대기 중인 파일이 수천 개여도 0.4초마다 전부 다시 쓰지 않게)
             seen = (t.status, t.done_bytes, t.verify_bytes, int(t.speed) >> 14, t.connections, t.error, t.note,
-                    t.verified, t.size, t.dest, t.disk_wait >= SLOW_DISK, t.unzipped, t.zip_removed,
+                    t.verified, t.size, t.dest, t.disk_wait >= SLOW_DISK, t.disk_stuck, t.unzipped, t.zip_removed,
                     int(t.retry_at - now) if t.status in PARKED else 0)
             if self._dl_seen.get(t.uid) == seen:
                 continue
@@ -1744,7 +1744,9 @@ class MainWindow(QMainWindow):
             q.setData(4, SORT_ROLE, int(eta) if eta else 10 ** 9)
             label = STATUS_LABEL.get(t.status, t.status)
             slow_disk = t.status == "downloading" and t.disk_wait >= SLOW_DISK
-            if slow_disk:
+            if t.disk_stuck and t.status == "downloading":
+                label = "저장 위치 응답 없음"
+            elif slow_disk:
                 label = f"{label} · 저장 위치가 느림"
             elif t.status == "downloading" and t.connections:
                 label = f"{label} · {t.connections}연결"
@@ -1791,7 +1793,9 @@ class MainWindow(QMainWindow):
                 tip += "\n다 받은 zip 을 풀고 있어요. 푼 파일을 확인한 뒤에만 zip 을 지워요."
             elif t.status == "moving":
                 tip += f"\n{MY_PC} 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
-            if slow_disk:
+            if t.disk_stuck and t.status == "downloading":
+                tip += "\n저장 위치(NAS, 외장 디스크)가 응답하지 않아요. 연결을 확인해 주세요. 다시 응답하면 이어서 받아요."
+            elif slow_disk:
                 tip += (f"\n저장 위치가 받는 속도를 못 따라가고 있어요 (기다린 시간의 {t.disk_wait * 100:.0f}%가 저장)."
                         + (f"\nNAS에 저장하는 중이면 설정의 'NAS에 저장할 때 {MY_PC}에 먼저 받고 옮기기'를 켜 보세요."
                            if not t.stage and is_network_path(t.dest) else ""))

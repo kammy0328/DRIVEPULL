@@ -225,7 +225,9 @@ def release(**k):
                        for n in ("DRIVEPULL.exe", "DRIVEPULL_Setup.exe")], **k}
 
 
-def test_updater_pick():
+def test_updater_pick(monkeypatch):
+    if sys.platform == "darwin":         # 맥용 파일을 고르는 건 test_mac.py
+        monkeypatch.setattr(updater, "asset_name", lambda inst: updater.SETUP if inst else updater.PORTABLE)
     assert updater.pick(release(), "0.9.0")["url"].endswith("/DRIVEPULL.exe")
     got = updater.pick(release(), "0.9.0", installed=True)
     assert got["url"].endswith("/DRIVEPULL_Setup.exe") and got["sha256"] == "ab" * 32

@@ -52,7 +52,7 @@ def disk(request, tmp_path):
 def test_unplugged_while_downloading(disk, server, monkeypatch):  # noqa: F811
     monkeypatch.setattr(E, "NET_WAITS", (0.5,))
     monkeypatch.setattr(E, "SYNC_INTERVAL", 0.5)
-    print("외장:", D.is_external(disk.root), "네트워크:", D.is_network_path(disk.root))
+    print("external:", D.is_external(disk.root), "network:", D.is_network_path(disk.root))
     assert D.is_external(disk.root) and not D.is_external(os.environ["SystemDrive"] + "\\x")
     Handler.delay = 0.05
     m = DownloadManager(S(), lambda t: Src(server), None)
@@ -61,7 +61,7 @@ def test_unplugged_while_downloading(disk, server, monkeypatch):  # noqa: F811
     assert wait(lambda: t.done_bytes > 5 << 20, 30), (t.status, t.error)
     disk.unplug()
     assert wait(lambda: t.status == "offline", 60), (t.status, t.error)
-    print("뽑은 뒤:", ascii(t.error))
+    print("after unplug:", ascii(t.error))
     disk.plug()
     Handler.delay = 0
     assert wait(lambda: t.status == "done", 90), (t.status, t.error)
@@ -82,5 +82,5 @@ def test_big_file_starts_at_once(disk):
             began = time.monotonic()
             f.seek(at)
             f.write(b"x" * (1 << 20))
-            print(disk.fs, "쓰기 위치", at >> 20, "MB:", round(time.monotonic() - began, 2), "초")
+            print(disk.fs, "write at", at >> 20, "MB:", round(time.monotonic() - began, 2), "s")
     os.remove(p)

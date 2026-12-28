@@ -1,9 +1,20 @@
 """여러 테스트 파일이 같이 쓰는 준비물."""
 import os
+import sys
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+@pytest.fixture(autouse=True)
+def _mac_like_others(request, monkeypatch):
+    """맥: 디스크에 적는 방법(전용 명령)과 디스크 종류는 test_mac.py 에서 실제로 확인하고, 나머지는 다른 OS 와 같은 조건으로."""
+    if sys.platform == "darwin" and not request.module.__name__.endswith("test_mac"):
+        import drivepull.engine as E
+        monkeypatch.setattr(E, "flush_file", lambda fd, remote=False: E.os.fsync(fd))
+        monkeypatch.setattr(E, "disk_is_hdd", lambda p: None)
+    yield
 
 
 @pytest.fixture()
@@ -31,3 +42,7 @@ def win(tmp_path, monkeypatch):
     svc.shutdown()
     w.loader.shutdown()
     w.hide()
+    # 지우지 않으면 다음 테스트에서 포인트 색을 바꿀 때마다 쌓인 창을 모두 다시 칠해서 점점 느려짐
+    from PySide6.QtCore import QEvent
+    w.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
