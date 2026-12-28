@@ -220,11 +220,11 @@ def test_real_drive_unplugged_while_downloading(disk, server, monkeypatch):  # n
     began = time.monotonic()
     assert E.preallocate(disk.path + "/big", 400 << 20) == (disk.fs == "APFS") and time.monotonic() - began < 1
     os.remove(disk.path + "/big")
-    Handler.delay = 0.05
+    Handler.delay = 0.25             # 디스크를 떼는 데 몇 초 걸릴 때가 있어서, 그 전에 다 받지 않게
     m = DownloadManager(S(), lambda t: Src(server), None)
     t = Task(name="a.mov", dest=disk.path + "/촬영/a.mov", source={"id": "a"}, size=SIZE, md5=MD5)
     m.add([t])
-    assert wait(lambda: t.done_bytes > 5 << 20, 30), (t.status, t.error)
+    assert wait(lambda: t.done_bytes > 3 << 20, 60), (t.status, t.error)
     disk.unplug()
     assert D.volume_missing(t.dest)
     assert wait(lambda: t.status == "offline", 40), (t.status, t.error)

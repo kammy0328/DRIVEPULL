@@ -181,6 +181,7 @@ class ProgressDelegate(QStyledItemDelegate):
         self.shown: dict[str, float] = {}      # 화면에 그리는 값 (실제 값을 부드럽게 따라감)
         self.live: dict[str, tuple] = {}       # 지금 움직이는 줄만
         self.phase = 0.0
+        self._ticked = 0.0
         self.timer = QTimer(view, interval=33, timeout=self._tick)
 
     def wake(self, rows: dict | None = None, alive=None):
@@ -202,17 +203,21 @@ class ProgressDelegate(QStyledItemDelegate):
             for k in [k for k in self.shown if k not in alive]:
                 del self.shown[k]
         if live and self.view.isVisible() and not self.timer.isActive():
+            self._ticked = time.monotonic()
             self.timer.start()
 
     def _tick(self):
         busy = False
         on = motion.enabled()
+        now = time.monotonic()
+        frames = min(6.0, max(0.5, (now - self._ticked) / 0.033))     # 화면을 드물게 그리는 컴퓨터에서도 같은 시간에 따라감
+        self._ticked = now
         for uid, (val, st) in self.live.items():
             cur = self.shown.get(uid, val)
             if not on or val < cur - 0.02 or abs(val - cur) < 0.0005:
                 cur = val                      # 뒤로 가는 건(검증 시작, 처음부터 다시) 바로 바꿈
             else:
-                cur += (val - cur) * 0.14
+                cur += (val - cur) * (1 - 0.86 ** frames)
                 busy = True
             self.shown[uid] = cur
             busy = busy or (st in self.MOVING and on)

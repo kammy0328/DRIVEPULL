@@ -2398,7 +2398,7 @@ class DownloadManager:
                              100 * dl.disk_time / waited if waited else 0,
                              ", 임시 폴더 거침" if t.stage else "",
                              ", 검증됨" if t.verified else ", 검증 안 됨",
-                             f", NAS 확인 {dl.syncs}번(최대 {dl.sync_max * 1000:.0f}ms)" if dl.syncs else "",
+                             f", 저장 확인 {dl.syncs}번(최대 {dl.sync_max * 1000:.0f}ms)" if dl.syncs else "",
                              ", 압축 풂" if t.unzipped else "")
                 else:
                     t.status = "queued" if want == "resume" else "paused"
