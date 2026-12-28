@@ -9,17 +9,17 @@ from PySide6.QtGui import QAction, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QToolButton,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QStackedWidget, QTreeWidget,
+                               QPushButton, QStackedWidget, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..config import APP_VERSION, Settings
+from ..config import APP_VERSION, MAC, MY_PC, Settings
 from ..disk import is_network_path
 from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
 from ..engine import AFTER, PARKED, STATUS_LABEL, UNFINISHED
 from ..log import log
 from ..service import Service
-from ..updater import Updater
+from ..updater import Updater, parse_version
 from . import style
 from .columns import Columns
 from .glass import Canvas, EmptyState, GlassFrame, Panel
@@ -33,6 +33,7 @@ from .settings_dialog import SettingsDialog
 from .taskbar import Taskbar
 from .thumbs import ThumbLoader
 from .watch_page import WatchPage
+from .msgbox import QMessageBox
 from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, NumDelegate,
                       ProgressDelegate, Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key,
                       reveal, safe_lt)
@@ -92,7 +93,7 @@ class DlItem(QTreeWidgetItem):
         return va < vb
 
 
-START = ("드라이브 링크를 붙여넣으세요", "창 아무 곳에서나 Ctrl+V, 또는 링크를 끌어다 놓아도 돼요. 여러 개도 한 번에 돼요.")
+START = ("드라이브 링크를 붙여넣으세요", f"창 아무 곳에서나 {'⌘V' if MAC else 'Ctrl+V'}, 또는 링크를 끌어다 놓아도 돼요. 여러 개도 한 번에 돼요.")
 
 
 class Bridge(QObject):
@@ -127,6 +128,7 @@ class MainWindow(QMainWindow):
         self._links = []
         self._hist_ver = -1
         self._quitting = False
+        self._closed = False
         self.root_item: DriveItem | None = None
         self._req = 0
         self._cancel: threading.Event | None = None
@@ -165,6 +167,7 @@ class MainWindow(QMainWindow):
         self._refresh_downloads()
         # 지난번에 받던 파일은 로그인 확인이 끝난 뒤(auth_ready) 이어받는다
         self._updated = self.s.extra.pop("resume_after_update", None)
+        self._updating_to = str(self.s.extra.pop("updating_to", "") or "")
         if self._updated is not None:
             self.s.save()
         if not self.svc.manager.hold:
@@ -179,7 +182,7 @@ class MainWindow(QMainWindow):
             self.svc.watcher.save()
             self.s.window_geometry = bytes(self.saveGeometry().toHex()).decode()
             self.s.save()
-            log.info("Windows 종료·로그아웃: 상태 저장")
+            log.info("시스템 종료·로그아웃: 상태 저장")
         except Exception:  # noqa: BLE001
             pass
 
@@ -201,7 +204,11 @@ class MainWindow(QMainWindow):
             again = [u for u in again if u not in set(self._after_login)]
         if self._updated is not None:
             mgr.resume(again)
-            QTimer.singleShot(600, lambda: self._toast(f"{APP_VERSION}로 업데이트했어요"))
+            # 권한 창에서 거절하는 등 설치가 안 됐으면 예전 버전이 다시 켜진다
+            failed = parse_version(self._updating_to) > parse_version(APP_VERSION)
+            QTimer.singleShot(600, lambda: self._toast(
+                f"{self._updating_to} 업데이트를 설치하지 못해서 {APP_VERSION}로 계속해요" if failed
+                else f"{APP_VERSION}로 업데이트했어요", error=failed))
         elif again and self.s.resume_on_start:
             mgr.resume(again)
             log.info("지난번에 받던 파일 %d개 이어받기", len(again))
@@ -249,6 +256,11 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+L"), self, self._focus_link)
         QShortcut(QKeySequence(Qt.Key_Escape), self.filter, self.filter.clear, context=Qt.WidgetShortcut)
         QShortcut(QKeySequence.Delete, self.dl, self._delete_selected, context=Qt.WidgetShortcut)
+        if MAC:
+            # 맥 자판의 delete 는 Qt 에서 Backspace. ⌘, 와 ⌘W 는 맥에서 늘 되는 것이라 여기서도 되게 함
+            QShortcut(QKeySequence(Qt.Key_Backspace), self.dl, self._delete_selected, context=Qt.WidgetShortcut)
+            QShortcut(QKeySequence.Preferences, self, self._open_settings)
+            QShortcut(QKeySequence.Close, self, self.close)
         self._fades = [FadeIn(self.pages.widget(i)) for i in range(self.pages.count())]
 
     def _build_side(self) -> QWidget:
@@ -1635,6 +1647,7 @@ class MainWindow(QMainWindow):
             return
         self.s.extra["resume_after_update"] = [t.uid for t in self.svc.manager.snapshot()
                                                if t.status in OPEN]
+        self.s.extra["updating_to"] = info["version"]
         self.update_path = str(u.path)
         self._quitting = True
         self.close()
@@ -1762,10 +1775,10 @@ class MainWindow(QMainWindow):
             elif t.status == "unzipping":
                 tip += "\n다 받은 zip 을 풀고 있어요. 푼 파일을 확인한 뒤에만 zip 을 지워요."
             elif t.status == "moving":
-                tip += "\n내 PC 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
+                tip += f"\n{MY_PC} 임시 폴더에 다 받은 파일을 저장 위치로 옮기고 있어요."
             if slow_disk:
                 tip += (f"\n저장 위치가 받는 속도를 못 따라가고 있어요 (기다린 시간의 {t.disk_wait * 100:.0f}%가 저장)."
-                        + ("\nNAS에 저장하는 중이면 설정의 'NAS에 저장할 때 내 PC에 먼저 받고 옮기기'를 켜 보세요."
+                        + (f"\nNAS에 저장하는 중이면 설정의 'NAS에 저장할 때 {MY_PC}에 먼저 받고 옮기기'를 켜 보세요."
                            if not t.stage and is_network_path(t.dest) else ""))
             q.setToolTip(0, tip)
             q.setToolTip(5, tip)
@@ -1888,11 +1901,20 @@ class MainWindow(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         from PySide6.QtWidgets import QApplication
-        self.tray = QSystemTrayIcon(QApplication.windowIcon() or self.windowIcon(), self)
+        icon = QApplication.windowIcon()
+        if icon.isNull():
+            from PySide6.QtGui import QIcon, QPixmap
+
+            from .logo import app_icon
+            icon = QIcon()
+            for px in (18, 36, 54):         # 맥 메뉴 막대 (독 아이콘은 앱에 든 것을 그대로 쓰려고 창 아이콘을 정하지 않음)
+                icon.addPixmap(QPixmap.fromImage(app_icon(px)))
+        self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip("DRIVEPULL")
         self.tray.messageClicked.connect(self._bring_front)
-        self.tray.activated.connect(
-            lambda why: self.bring_front() if why != QSystemTrayIcon.Context else None)
+        if not MAC:             # 맥은 누르면 메뉴가 펼쳐짐
+            self.tray.activated.connect(
+                lambda why: self.bring_front() if why != QSystemTrayIcon.Context else None)
         menu = QMenu(self)
         menu.addAction("열기", self.bring_front)
         menu.addAction("감시 링크 지금 확인", self.svc.watcher.check_now)
@@ -1900,6 +1922,27 @@ class MainWindow(QMainWindow):
         menu.addAction("종료", self._quit_from_tray)
         self.tray.setContextMenu(menu)
         self.tray.show()
+
+    def app_state_changed(self, state):
+        """맥: 창을 닫고 메뉴 막대에서 감시하는 중에 독 아이콘을 누르면 창을 다시 연다."""
+        if state == Qt.ApplicationActive and self.isHidden() and not self._closed:
+            self.bring_front()
+
+    def quit_requested(self):
+        """맥: ⌘Q, 독 메뉴의 종료, 로그아웃·시스템 종료. 창이 숨어 있어도 정리하고 끝낸다."""
+        if self._closed:
+            return
+        from .. import mac
+        try:
+            ending = mac.session_ending()
+        except Exception:  # noqa: BLE001
+            ending = False
+        if ending:              # 물어보느라 맥이 꺼지는 걸 막지 않는다. 받던 파일은 다음에 켜면 이어받음
+            self._session_ending()
+            self._closed = True
+            self._dl_timer.stop()
+            os._exit(0)
+        self._quit_from_tray()
 
     def _quit_from_tray(self):
         self._quitting = True
@@ -2026,7 +2069,10 @@ class MainWindow(QMainWindow):
             if not self.s.extra.get("tray_told"):
                 self.s.extra["tray_told"] = True
                 self.s.save()
-                self._tray_message("트레이에서 계속 감시해요", "완전히 끄려면 트레이 아이콘을 우클릭해 종료를 누르세요")
+                if MAC:
+                    self._tray_message("메뉴 막대에서 계속 감시해요", "완전히 끄려면 ⌘Q 를 누르거나 메뉴 막대 아이콘에서 종료를 누르세요")
+                else:
+                    self._tray_message("트레이에서 계속 감시해요", "완전히 끄려면 트레이 아이콘을 우클릭해 종료를 누르세요")
             return
         mgr = self.svc.manager
         tasks = mgr.snapshot()
@@ -2059,6 +2105,7 @@ class MainWindow(QMainWindow):
                 e.ignore()
                 return
         self._dl_timer.stop()
+        self._closed = True
 
         def geometry():
             self.s.window_geometry = bytes(self.saveGeometry().toHex()).decode()

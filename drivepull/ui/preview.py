@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 
+MAC_APPS = ("Google Chrome", "Microsoft Edge", "Whale", "Naver Whale", "Brave Browser", "Vivaldi")
 APP_MODE = ("chrome.exe", "msedge.exe", "whale.exe", "brave.exe", "vivaldi.exe")     # --app 을 지원하는 브라우저
 
 
@@ -48,8 +49,26 @@ def default_browser() -> str:
     return exe_from_command(_reg("HKCR", prog + r"\shell\open\command")) if prog else ""
 
 
+def find_mac_browser(folders=("/Applications", "~/Applications")) -> str:
+    from .. import mac
+    try:
+        d = mac.default_browser()
+    except Exception:  # noqa: BLE001
+        d = ""
+    if d and os.path.splitext(os.path.basename(d.rstrip("/")))[0] in MAC_APPS:
+        return d
+    for name in MAC_APPS:
+        for f in folders:
+            p = os.path.join(os.path.expanduser(f), name + ".app")
+            if os.path.isdir(p):
+                return p
+    return ""
+
+
 def find_browser() -> str:
     """앱 모드로 열 브라우저. 기본 브라우저가 크로미움 계열이면 그것(로그인이 돼 있을 가능성이 가장 높음)."""
+    if sys.platform == "darwin":
+        return find_mac_browser()
     if sys.platform != "win32":
         return ""
     d = default_browser()
@@ -71,8 +90,12 @@ def open_preview(fid: str, rk: str = "", size: tuple[int, int] = (1280, 760)) ->
     exe = find_browser()
     if not exe:
         return False
+    if exe.endswith(".app"):
+        exe_args = ["/usr/bin/open", "-na", exe, "--args"]
+    else:
+        exe_args = [exe]
     try:
-        subprocess.Popen([exe, f"--app={web_url(fid, rk)}", f"--window-size={size[0]},{size[1]}"], close_fds=True)
+        subprocess.Popen([*exe_args, f"--app={web_url(fid, rk)}", f"--window-size={size[0]},{size[1]}"], close_fds=True)
         return True
     except OSError:
         return False

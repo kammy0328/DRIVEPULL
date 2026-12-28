@@ -26,3 +26,17 @@ sizes = [256, 128, 64, 48, 40, 32, 24, 20, 16]
 ims = [pil(s) for s in sizes]
 ims[0].save(os.path.join(out, "icon.ico"), sizes=[(s, s) for s in sizes], append_images=ims[1:])
 pil(1024).save(os.path.join(out, "icon.png"))
+
+
+def mac(size):
+    """맥 아이콘 틀: 1024 가운데 824 크기의 타일 (독에서 다른 앱과 크기가 맞음). 아주 작은 크기는 여백 없이 크게."""
+    small = size <= 32
+    tile = pil(size if small else round(size * 824 / 1024 / 0.92))
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    at = (size - tile.width) // 2
+    im.paste(tile, (at, at))
+    return im
+
+
+macs = [mac(s) for s in (1024, 512, 256, 128, 64, 32, 16)]
+macs[0].save(os.path.join(out, "icon.icns"), append_images=macs[1:])

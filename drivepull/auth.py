@@ -192,7 +192,10 @@ class GoogleAuth:
         data = {"creds": json.loads(self.creds.to_json()), "email": self.email, "name": self.name}
         tmp = TOKEN_PATH.with_suffix(".tmp")
         try:
-            tmp.write_bytes(protect(json.dumps(data).encode("utf-8")))
+            blob = protect(json.dumps(data).encode("utf-8"))
+            tmp.unlink(missing_ok=True)
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+                f.write(blob)               # 다른 계정은 읽을 수 없는 파일로 (Windows 는 내용도 암호화)
             os.replace(tmp, TOKEN_PATH)
         except OSError as e:
             log.warning("로그인 저장 실패: %s", e)

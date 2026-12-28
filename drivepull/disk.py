@@ -29,7 +29,15 @@ def drive_key(path: str) -> str:
 
 def is_network_path(path: str) -> bool:
     """NAS 같은 네트워크 위치인지 (\\\\서버\\공유 경로, 네트워크 드라이브로 연결한 드라이브 문자)."""
-    if sys.platform != "win32" or not path:
+    if not path:
+        return False
+    if sys.platform == "darwin":
+        from . import mac
+        try:
+            return not mac.mount_of(path)[2]
+        except Exception:  # noqa: BLE001
+            return False
+    if sys.platform != "win32":
         return False
     ap = os.path.abspath(path)
     if ap.startswith("\\\\"):
@@ -37,6 +45,17 @@ def is_network_path(path: str) -> bool:
     try:
         import ctypes
         return ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(ap)[0] + "\\") == 4      # DRIVE_REMOTE
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def volume_missing(path: str) -> bool:
+    """외장 디스크나 NAS 가 빠져 있는지 (맥). Windows 는 오류 번호로 구분한다 (engine.really_missing)."""
+    if sys.platform != "darwin" or not path:
+        return False
+    from . import mac
+    try:
+        return mac.volume_missing(path)
     except Exception:  # noqa: BLE001
         return False
 
@@ -104,9 +123,20 @@ def shortage(new_tasks: Iterable, pending_tasks: Iterable = (),
     for k, n in need.items():
         free = free_bytes(where[k])
         if free is not None and n > free:
-            label = k if sys.platform == "win32" else existing_parent(where[k])
+            label = k if sys.platform == "win32" else _volume_name(where[k])
             out.append((label, n, free))
     return out
+
+
+def _volume_name(path: str) -> str:
+    if sys.platform != "darwin":
+        return existing_parent(path)
+    from . import mac
+    try:
+        root = mac.mount_of(path)[0]
+    except Exception:  # noqa: BLE001
+        return existing_parent(path)
+    return root[len("/Volumes/"):] if root.startswith("/Volumes/") else "맥 디스크"
 
 
 def human(n: float) -> str:

@@ -1,4 +1,4 @@
-"""다운로드 중 PC 절전 방지 (Windows). 화면 꺼짐은 막지 않고 시스템 절전만 막는다."""
+"""다운로드 중 PC 절전 방지 (Windows, 맥). 화면 꺼짐은 막지 않고 시스템 절전만 막는다."""
 from __future__ import annotations
 
 import sys
@@ -13,6 +13,15 @@ def keep_awake(on: bool) -> bool:
     global _state
     if on == _state:
         return True
+    if sys.platform == "darwin":
+        from . import mac
+        try:
+            if mac.keep_awake(on):
+                _state = on
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
     if sys.platform != "win32":
         _state = on
         return True

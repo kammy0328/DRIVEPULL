@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QListWidg
                                QPushButton, QSlider, QStyle, QStyledItemDelegate, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
+from ..config import MAC
 from . import motion, style
 from .widgets import fmt_size, natural_key
 
@@ -393,6 +394,10 @@ class ThumbGrid(QWidget):
         loader.loaded.connect(self._on_loaded)
         QShortcut(QKeySequence(Qt.Key_Space), self.view, self._toggle_selected)
         QShortcut(QKeySequence(Qt.Key_Backspace), self.view, self.go_up)
+        if MAC:                 # Finder 의 뒤로·앞으로·위로·열기
+            for key, fn in ((Qt.CTRL | Qt.Key_BracketLeft, self.go_back), (Qt.CTRL | Qt.Key_BracketRight, self.go_forward),
+                            (Qt.CTRL | Qt.Key_Up, self.go_up), (Qt.CTRL | Qt.Key_Down, self._enter_selected)):
+                QShortcut(QKeySequence(key), self, fn)
         QShortcut(QKeySequence(Qt.ALT | Qt.Key_Left), self, self.go_back)
         QShortcut(QKeySequence(Qt.ALT | Qt.Key_Right), self, self.go_forward)
         QShortcut(QKeySequence(Qt.Key_Return), self.view, self._enter_selected)

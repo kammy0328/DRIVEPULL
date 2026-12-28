@@ -115,18 +115,119 @@ jobs:
             dist/DRIVEPULL.exe
             dist/DRIVEPULL_Setup.exe
 
-      # main 에 올라온 버전(config.py APP_VERSION)의 Release 가 없으면 자동 생성
+  # 맥: 애플 실리콘과 인텔을 각각 그 맥에서 만들고, 설치부터 업데이트까지 실제로 해 봄
+  mac-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: AppleSilicon }
+          - { os: macos-15-intel, arch: Intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DMG: DRIVEPULL_Mac_${{ matrix.arch }}.dmg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # PySide6 6.12 부터는 macOS 14 이상에서만 켜져서, 13 에서도 켜지는 마지막 버전을 쓴다
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q --prefer-binary "PySide6>=6.11,<6.12" -r requirements.txt pyinstaller pytest
+          pip list | grep -iE "pyside|pyinstaller|cryptography"
+
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q tests -o faulthandler_timeout=120
+
+      - name: Embed OAuth client (GitHub Secrets)
+        shell: python
+        env:
+          CID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          CSEC: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          import os
+          cid, sec = os.environ.get("CID", ""), os.environ.get("CSEC", "")
+          with open("drivepull/_client_config.py", "w", encoding="utf-8") as f:
+              f.write(f"CLIENT_ID = {cid!r}\nCLIENT_SECRET = {sec!r}\n")
+
+      - name: Build app
+        run: |
+          pyinstaller --noconfirm --log-level WARN installer/drivepull_mac.spec
+          tools/make_dmg.sh "$DMG"
+
+      - name: Install test
+        run: tools/mac_install_test.sh "dist/$DMG"
+
+      - name: UI screenshots
+        if: always()
+        run: |
+          mkdir -p shots
+          python tools/shots.py shots || true
+          cp /tmp/ui_selftest/window.png shots/app_window.png || true
+          cp /tmp/mac_screen.png shots/desktop.png || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-screenshots-${{ matrix.arch }}
+          path: shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DRIVEPULL-mac-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  # 최신 macOS 에서도 켜지는지 (만든 dmg 를 그대로 받아서 확인)
+  mac-latest:
+    needs: mac-app
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: DRIVEPULL-mac-AppleSilicon
+          path: dist
+      - name: Install test
+        run: tools/mac_install_test.sh dist/DRIVEPULL_Mac_AppleSilicon.dmg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-screenshots-latest
+          path: |
+            /tmp/mac_screen.png
+            /tmp/ui_selftest/window.png
+
+  # main 에 올라온 버전(config.py APP_VERSION)의 Release 가 없으면 자동 생성. Windows 와 맥이 모두 통과해야 올라간다
+  release:
+    needs: [windows-exe, mac-app, mac-latest]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DRIVEPULL-*
+          path: dist
+          merge-multiple: true
       - name: Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ver=$(python -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('drivepull/config.py', encoding='utf-8').read()).group(1))")
+          ls -l dist
+          files="dist/DRIVEPULL_Setup.exe dist/DRIVEPULL.exe dist/DRIVEPULL_Mac_AppleSilicon.dmg dist/DRIVEPULL_Mac_Intel.dmg"
+          ver=$(python3 -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('drivepull/config.py', encoding='utf-8').read()).group(1))")
           if gh release view "v$ver" >/dev/null 2>&1; then
-            echo "v$ver 이미 있음: exe 교체"
-            gh release upload "v$ver" dist/DRIVEPULL.exe dist/DRIVEPULL_Setup.exe --clobber
+            echo "v$ver 이미 있음: 파일 교체"
+            gh release upload "v$ver" $files --clobber
           else
             git log -1 --format=%b | grep -vE "^(Co-Authored-By|Claude-Session):" > notes.md
-            gh release create "v$ver" dist/DRIVEPULL.exe dist/DRIVEPULL_Setup.exe --title "DRIVEPULL $ver" --notes-file notes.md --latest
+            gh release create "v$ver" $files --title "DRIVEPULL $ver" --notes-file notes.md --latest
           fi

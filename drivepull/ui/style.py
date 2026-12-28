@@ -324,8 +324,18 @@ def assets_dir() -> str:
 
 
 def title_bar(win) -> None:
-    """창 제목줄을 바탕과 같은 색으로 (Windows 11. 그 전 버전은 어두운 제목줄까지만)."""
+    """창 제목줄을 바탕과 같은 색으로 (맥, Windows 11. Windows 10 은 어두운 제목줄까지만)."""
     import sys
+    if sys.platform == "darwin":
+        from PySide6.QtGui import QGuiApplication
+
+        from .. import mac
+        try:
+            if QGuiApplication.platformName() == "cocoa":
+                mac.title_bar(int(win.winId()), tuple(int(SIDE.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)))
+        except Exception:  # noqa: BLE001
+            pass
+        return
     if sys.platform != "win32":
         return
     try:

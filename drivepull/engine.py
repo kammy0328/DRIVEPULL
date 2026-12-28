@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
+from .disk import volume_missing
 from .log import log
 from .store import save_json, typed
 
@@ -91,6 +92,9 @@ def storage_error(e: OSError, doing: str = "저장 위치에 쓸 수 없습니�
     """파일을 읽고 쓰다 난 오류를 구분한다: 기다리면 되는 것(NAS 연결 끊김 등)은 StorageError, 아니면 DownloadError.
     opened: 이미 열어 둔 파일에 쓰다가 난 오류."""
     win = getattr(e, "winerror", None)
+    if isinstance(e.filename, str) and volume_missing(e.filename):
+        # 맥: 빠진 드라이브에 폴더를 만들려고 하면 "권한 없음"이라고 나온다
+        return StorageError(f"저장 위치에 닿지 않습니다: {e}")
     if win in _FULL_WIN or e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
         return DownloadError("디스크 공간이 부족합니다")
     if win == 223 or e.errno == errno.EFBIG:
@@ -109,7 +113,9 @@ def storage_error(e: OSError, doing: str = "저장 위치에 쓸 수 없습니�
 
 def really_missing(path: str) -> bool:
     """파일이 정말 없는지. Windows 는 NAS 가 끊겨 있어도 "파일 없음"이라고 알려주므로 Windows 오류 번호로 구분한다
-    (2 = 폴더는 있는데 파일이 없음, 3·53·67 = 경로에 닿지 않음)."""
+    (2 = 폴더는 있는데 파일이 없음, 3·53·67 = 경로에 닿지 않음). 맥은 드라이브가 연결돼 있는지를 본다."""
+    if volume_missing(path):
+        return False
     try:
         os.stat(fs_path(path))
     except FileNotFoundError as e:
@@ -291,6 +297,43 @@ def fs_path(p: str) -> str:
     return p
 
 
+def name_key(path: str) -> str:
+    """같은 파일을 가리키는 경로인지 비교하는 값. Windows 와 맥은 대소문자를 구분하지 않고,
+    맥은 한글을 풀어 쓴 이름(NFD)과 모아 쓴 이름(NFC)도 같은 파일로 본다."""
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", path).lower()
+    return os.path.normcase(path)
+
+
+def flush_file(fd: int, remote: bool = False) -> None:
+    """지금까지 쓴 내용이 디스크에 실제로 적히게 한다. 맥의 fsync 는 디스크 안의 임시 기억 장치까지만 보내므로 전용 명령을 쓴다.
+    내 맥의 디스크는 '이 뒤에 쓰는 것보다 먼저 적힘'만 보장하면 되고(빠름), NAS 는 끝까지 적히게 한다."""
+    if sys.platform == "darwin":
+        import fcntl
+        for cmd in (51,) if remote else (85, 51):          # F_FULLFSYNC, F_BARRIERFSYNC
+            try:
+                fcntl.fcntl(fd, cmd)
+                return
+            except OSError as e:
+                if e.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY, getattr(errno, "EOPNOTSUPP", -1)):
+                    raise
+    os.fsync(fd)
+
+
+def write_all(fh, data) -> None:
+    """data 를 끝까지 쓴다. 버퍼 없이 연 파일은 디스크가 거의 찼을 때 일부만 쓰고 오류 없이 돌아올 수 있는데,
+    그걸 모르고 넘어가면 파일 중간이 0 으로 비게 된다."""
+    n = fh.write(data)
+    if n is None or n == len(data):
+        return
+    view = memoryview(data)
+    while n < len(view):
+        more = fh.write(view[n:])
+        if not more:
+            raise OSError(errno.EIO, "쓰지 못함")
+        n += more
+
+
 def _set_sparse(fh, on: bool = True) -> bool:
     """NTFS에서 큰 파일을 미리 잡을 때 0으로 채우는 지연을 없앤다 (Windows 전용)."""
     if sys.platform != "win32":
@@ -331,7 +374,9 @@ def _win_set_eof(fh, size: int) -> bool:
 
 def boot_time() -> float:
     """이 PC 가 켜진 시각. 다르면 그 사이에 PC 가 다시 켜진 것."""
-    return time.time() - time.monotonic()
+    # 맥의 monotonic 은 잠자는 동안 멈춰 있어서, 잠들었다 깨기만 해도 다시 켜진 것처럼 보인다
+    clock = getattr(time, "CLOCK_MONOTONIC_RAW", None) if sys.platform == "darwin" else None
+    return time.time() - (time.clock_gettime(clock) if clock is not None else time.monotonic())
 
 
 def replace_file(src: str, dst: str, move: Callable = os.replace) -> None:
@@ -357,7 +402,13 @@ def preallocate(path: str, size: int) -> bool:
             if _win_set_eof(f, size):
                 return sparse
         f.truncate(size)
-        return True
+    if sys.platform == "darwin":
+        from . import mac
+        try:
+            return mac.mount_of(path)[1] not in ("exfat", "msdos", "hfs")
+        except Exception:  # noqa: BLE001
+            pass
+    return True
 
 
 HDD_MAX_CONNS = 4
@@ -370,6 +421,17 @@ def disk_is_hdd(path: str) -> Optional[bool]:
 
     Windows IOCTL_STORAGE_QUERY_PROPERTY / StorageDeviceSeekPenaltyProperty 사용 (관리자 권한 불필요).
     """
+    if sys.platform == "darwin":
+        from . import mac
+        try:
+            where, _, local = mac.mount_of(path)
+            if where not in _disk_cache:
+                ssd = mac.solid_state(path) if local else None
+                _disk_cache[where] = None if ssd is None else not ssd
+            return _disk_cache[where]
+        except Exception as e:  # noqa: BLE001
+            disk_debug[path] = repr(e)
+            return None
     if sys.platform != "win32":
         return None
     drive = os.path.splitdrive(os.path.abspath(path))[0]
@@ -459,6 +521,10 @@ def human_size(n) -> str:
 
 def _move_new(src: str, dst: str) -> None:
     """이름을 바꾸되, 그 이름의 파일이 이미 있으면 덮어쓰지 않고 FileExistsError. (Windows 의 rename 이 원래 그렇게 동작함)"""
+    if sys.platform == "darwin":
+        from . import mac
+        if mac.rename_new(src, dst):
+            return
     if sys.platform != "win32" and os.path.exists(dst):
         raise FileExistsError(errno.EEXIST, "이미 있음", dst)
     os.rename(src, dst)
@@ -748,7 +814,7 @@ class SegmentedDownload:
         if self._sync_fh is not None:
             began = time.monotonic()
             try:
-                os.fsync(self._sync_fh.fileno())     # 여기까지 받은 건 NAS 에 확실히 적힘
+                flush_file(self._sync_fh.fileno(), True)     # 여기까지 받은 건 NAS 에 확실히 적힘
             except OSError as e:
                 self.lost = True
                 self._fail(storage_error(e, opened=True))
@@ -766,7 +832,7 @@ class SegmentedDownload:
                 json.dump(st, f)
                 if not self.sync:
                     f.flush()
-                    os.fsync(f.fileno())     # 이름만 바뀌고 내용이 안 적힌 채 정전되면 기록이 통째로 사라짐
+                    flush_file(f.fileno())     # 이름만 바뀌고 내용이 안 적힌 채 정전되면 기록이 통째로 사라짐
             os.replace(fs_path(tmp), fs_path(self.task.state_path))
         except OSError:
             pass
@@ -776,7 +842,7 @@ class SegmentedDownload:
         """받은 데이터를 디스크에 실제로 적게 한다."""
         try:
             with open(fs_path(self.task.part_path), "r+b") as f:
-                os.fsync(f.fileno())
+                flush_file(f.fileno(), self.sync)
             return True
         except OSError:
             return False
@@ -882,7 +948,7 @@ class SegmentedDownload:
                             data = chunk[:allowed]
                             try:
                                 fh.seek(pos)
-                                fh.write(data)
+                                write_all(fh, data)
                             except OSError as e:
                                 raise _WriteFailed(e)
                             wrote = time.perf_counter()
@@ -1088,6 +1154,8 @@ class SegmentedDownload:
     def run(self) -> bool:
         """완료하면 True, 일시정지로 멈추면 False, 실패하면 예외."""
         t = self.task
+        if volume_missing(t.dest):
+            raise StorageError("저장 위치에 닿지 않습니다: 드라이브가 연결되어 있지 않음")
         os.makedirs(fs_path(os.path.dirname(t.dest) or "."), exist_ok=True)
         if t.stage:
             try:
@@ -1388,7 +1456,7 @@ class SegmentedDownload:
                 except OSError:
                     pass
             with open(fs_path(t.part_path), "r+b") as f:
-                os.fsync(f.fileno())        # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인 (작은 파일도: 1~몇 ms)
+                flush_file(f.fileno(), self.sync)     # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인 (작은 파일도: 1~몇 ms)
             dest = place_file(t.part_path, t.dest)
         if dest != t.dest:
             t.note = f"같은 이름이 있어 {os.path.basename(dest)} 로 저장"
@@ -1445,7 +1513,7 @@ class SegmentedDownload:
                 if not stopped:
                     try:
                         out.flush()
-                        os.fsync(out.fileno())  # 임시 폴더의 원본을 지우기 전에 저장 위치에 끝까지 적혔는지 확인
+                        flush_file(out.fileno(), True)  # 임시 폴더의 원본을 지우기 전에 저장 위치에 끝까지 적혔는지 확인
                     except OSError as e:
                         raise _WriteFailed(e)
             if stopped:
@@ -1530,7 +1598,7 @@ class Listing:
                 with os.scandir(fs_path(folder or ".")) as it:
                     for e in it:
                         try:
-                            got[os.path.normcase(e.name)] = e.stat().st_size
+                            got[name_key(e.name)] = e.stat().st_size
                         except OSError:
                             continue
             except (FileNotFoundError, NotADirectoryError) as e:
@@ -1538,7 +1606,7 @@ class Listing:
             except OSError:
                 self.dead.add(drive)
             self.dirs[folder] = got
-        return self.dirs[folder].get(os.path.normcase(name))
+        return self.dirs[folder].get(name_key(name))
 
 
 # ---------------------------------------------------------------- manager
@@ -1589,11 +1657,11 @@ class DownloadManager:
             disk.size(t.dest)       # 잠그기 전에 미리 읽어 둠 (느린 NAS 를 읽는 동안 다른 다운로드가 멈추지 않게)
         with self.lock:
             # 저장 경로가 같은 작업 (Windows 는 대소문자를 구분하지 않음). 임시 파일을 같이 쓰게 되면 파일이 망가진다.
-            taken = {os.path.normcase(t.dest): t for t in self.tasks if t.status not in ("done", "skipped")}
-            got = {(os.path.normcase(t.dest), t.source.get("id")) for t in self.tasks
+            taken = {name_key(t.dest): t for t in self.tasks if t.status not in ("done", "skipped")}
+            got = {(name_key(t.dest), t.source.get("id")) for t in self.tasks
                    if t.status in ("done", "skipped")}
             for t in tasks:
-                key = os.path.normcase(t.dest)
+                key = name_key(t.dest)
                 other = taken.get(key)
                 if other is None and (key, t.source.get("id")) in got and not t.source.get("force") \
                         and t.size is not None and disk.size(t.dest) == t.size:
@@ -1622,12 +1690,12 @@ class DownloadManager:
                     # 이름만 같은 다른 파일 (다른 폴더의 같은 이름 등): 번호를 붙여 따로 저장
                     root, ext = os.path.splitext(t.dest)
                     i = 1
-                    while (os.path.normcase(f"{root} ({i}){ext}") in taken
+                    while (name_key(f"{root} ({i}){ext}") in taken
                            or disk.size(f"{root} ({i}){ext}") is not None):
                         i += 1
                     t.dest = f"{root} ({i}){ext}"
                     t.note = f"같은 이름의 다른 파일이 받는 중이라 {os.path.basename(t.dest)} 로 저장"
-                    key = os.path.normcase(t.dest)
+                    key = name_key(t.dest)
                 if not t.source.get("force") and t.size is not None and disk.size(t.dest) == t.size \
                         and (not t.md5 or not self.settings.verify_md5 or self.known(t)):
                     # 검사값을 아는 파일은 여기서 건너뛰지 않고, 시작할 때 내용까지 같은지 비교한다 (_same_as_existing)
@@ -1859,7 +1927,7 @@ class DownloadManager:
             return
 
         def norm(name: str) -> str:
-            return os.path.normcase(unicodedata.normalize("NFC", name))
+            return name_key(unicodedata.normalize("NFC", name))
 
         listed: dict = {}
         for t in tasks:

@@ -1,10 +1,13 @@
-"""로그인 정보를 Windows 계정으로만 풀리게 암호화 (DPAPI). 다른 PC나 다른 계정에서는 못 읽는다."""
+"""로그인 정보를 Windows 계정으로만 풀리게 암호화 (DPAPI). 다른 PC나 다른 계정에서는 못 읽는다.
+
+맥은 이 계정만 읽을 수 있는 파일로 둔다 (auth._save). 키체인은 앱 서명이 바뀔 때마다(업데이트할 때마다)
+암호를 묻는 창이 떠서 쓰지 않는다."""
 from __future__ import annotations
 
 import sys
 
 MAGIC = b"DPAPI1\n"
-PLAIN = b"PLAIN1\n"      # Windows 가 아닌 곳(개발·테스트)에서만
+PLAIN = b"PLAIN1\n"      # Windows 가 아닌 곳에서
 
 
 def _dpapi(data: bytes, protect: bool) -> bytes:

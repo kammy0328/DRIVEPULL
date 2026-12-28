@@ -7,12 +7,14 @@ import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from ..config import MAC
 from . import style
 from .columns import Columns
 from .glass import EmptyState, Panel
+from .msgbox import QMessageBox
 from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal, safe_lt
 
 FID = Qt.UserRole + 1
@@ -97,6 +99,8 @@ class HistoryPage(QWidget):
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
         QShortcut(QKeySequence.Delete, self.tree, self.forget_selected, context=Qt.WidgetShortcut)
+        if MAC:                 # 맥 자판의 delete
+            QShortcut(QKeySequence(Qt.Key_Backspace), self.tree, self.forget_selected, context=Qt.WidgetShortcut)
         v.addWidget(Panel(self.tree), 1)
         self.empty = EmptyState("history")
         v.addWidget(self.empty, 1)

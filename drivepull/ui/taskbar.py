@@ -1,4 +1,4 @@
-"""Windows 작업 표시줄 아이콘에 진행률 표시 (ITaskbarList3). 다른 OS 나 실패 시에는 아무 일도 하지 않는다."""
+"""작업 표시줄 아이콘에 진행률 표시 (Windows ITaskbarList3, 맥은 독 아이콘에 "42%"). 실패하면 아무 일도 하지 않는다."""
 from __future__ import annotations
 
 import sys
@@ -11,6 +11,10 @@ class Taskbar:
         self._obj = None
         self._last = None
         self.ok = False
+        if sys.platform == "darwin":
+            from PySide6.QtGui import QGuiApplication
+            self.ok = QGuiApplication.platformName() == "cocoa"
+            return
         if sys.platform != "win32":
             return
         try:
@@ -49,6 +53,16 @@ class Taskbar:
 
     def set(self, win, frac: float, state: str = "normal") -> bool:
         """win: 창 (QWidget). 값이 그대로면 다시 부르지 않는다."""
+        if sys.platform == "darwin" and self.ok:
+            text = f"{int(max(0.0, min(1.0, frac)) * 100)}%" if state in ("normal", "error") else ""
+            if text != self._last:
+                from .. import mac
+                try:
+                    mac.dock_label(text)
+                except Exception:  # noqa: BLE001
+                    return False
+                self._last = text
+            return True
         if self._obj is None:
             return False
         key = (round(frac, 3), state)
