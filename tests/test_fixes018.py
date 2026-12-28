@@ -3,11 +3,20 @@ import os
 import threading
 import time
 
+import pytest
+
 import drivepull.engine as E
 from drivepull.engine import DownloadManager, Task
-from tests.test_engine import DATA
+from tests.test_engine import DATA, SIZE, Handler
 from tests.test_engine import server  # noqa: F401
 from tests.test_fixes017 import S, Src, task, wait
+
+
+@pytest.fixture(autouse=True)
+def reset():
+    yield
+    Handler.delay = 0.0
+    Handler.fail_every = 0
 
 
 class Creds:
@@ -146,3 +155,97 @@ def test_space_is_checked_once_per_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "drive_key", lambda p: (asked.append(p), real(p))[1])
     ts = [Task(name=f"{i}", dest=str(tmp_path / f"{i}"), size=1, source={"id": str(i)}) for i in range(500)]
     assert D.shortage(ts, (), lambda t: False) == [] and len(asked) == 1
+
+
+# ---------------------------------------------------------------- exFAT 같은 드라이브, 외장 디스크
+@pytest.fixture()
+def exfat(monkeypatch):
+    """빈 자리를 건너뛰어 쓸 수 없는 드라이브: 파일 끝보다 멀리 쓰면 그 사이를 0 으로 채우느라 멈춘다."""
+    monkeypatch.setattr(E, "BLOCK", 2 << 20)
+    monkeypatch.setattr(E, "preallocate", lambda p, size: open(p, "wb").close())
+
+
+def _far_writes(monkeypatch):
+    """파일 끝에서 얼마나 멀리 건너뛰어 썼는지 (0 으로 채워야 하는 양)."""
+    jumps = []
+    real = E.write_all
+
+    def write(fh, data):
+        jumps.append(max(0, fh.tell() - os.fstat(fh.fileno()).st_size))
+        real(fh, data)
+    monkeypatch.setattr(E, "write_all", write)
+    return jumps
+
+
+def test_exfat_is_written_from_the_front(server, tmp_path, monkeypatch, exfat):  # noqa: F811
+    """exFAT 외장 SSD 에 큰 파일을 받으면, 여러 연결이 파일 뒤쪽에 먼저 쓰면서 앞을 0 으로 채우느라 몇 분씩 멈췄음."""
+    jumps = _far_writes(monkeypatch)
+    t = task(tmp_path)
+    dl = E.SegmentedDownload(t, Src(server), 4, threading.Event())
+    assert dl.run() is True and dl.blocks
+    assert open(t.dest, "rb").read() == DATA
+    assert max(jumps) <= 4 * E.BLOCK                  # 연결 수만큼의 조각 안에서만 앞서감
+
+
+def test_exfat_download_resumes(server, tmp_path, monkeypatch, exfat):  # noqa: F811
+    Handler.delay = 0.02
+    stop = threading.Event()
+    t = task(tmp_path)
+    dl = E.SegmentedDownload(t, Src(server), 4, stop)
+    got = []
+    th = threading.Thread(target=lambda: got.append(dl.run()))
+    th.start()
+    assert wait(lambda: dl.done_bytes() > SIZE // 3)
+    stop.set()
+    th.join(15)
+    assert got == [False] and 0 < os.path.getsize(t.part_path) <= SIZE
+    Handler.delay = 0
+    # 마지막에 받은 일부가 디스크에 적히지 못한 채 뽑힌 것처럼 파일을 줄임
+    have = os.path.getsize(t.part_path)
+    os.truncate(t.part_path, have - 700_000)
+    again = E.SegmentedDownload(t, Src(server), 4, threading.Event())
+    assert again.run() is True and again.blocks
+    assert open(t.dest, "rb").read() == DATA and again.counter < SIZE      # 처음부터 다시 받지 않음
+
+
+def test_exfat_drive_lost_and_back(server, tmp_path, monkeypatch, exfat):  # noqa: F811
+    from tests.test_storage_drop import Nas
+    monkeypatch.setattr(E, "NET_WAITS", (0.3,))
+    monkeypatch.setattr(E, "REWIND", 1 << 20)
+    Handler.delay = 0.05
+    nas = Nas(monkeypatch, tmp_path / "out", lambda: OSError(5, "I/O error"))
+    m = DownloadManager(S(), lambda t: Src(server), None)
+    t = task(tmp_path)
+    m.add([t])
+    assert wait(lambda: t.done_bytes > 5 << 20)
+    nas.down = True
+    assert wait(lambda: t.status == "offline"), (t.status, t.error)
+    nas.down = False
+    Handler.delay = 0
+    assert wait(lambda: t.status == "done") and t.verified and open(t.dest, "rb").read() == DATA
+    m.shutdown()
+
+
+def test_wrong_size_on_disk_is_never_done(server, tmp_path, monkeypatch):  # noqa: F811
+    """받은 양은 맞는데 디스크의 파일이 짧으면(적히지 못한 부분) 완료로 치지 않고 다시 받는다."""
+    t = task(tmp_path, md5=None)
+    dl = E.SegmentedDownload(t, Src(server), 4, threading.Event())
+    real = dl._finish
+
+    def finish(*a, **k):
+        os.truncate(t.part_path, SIZE - 5000)
+        return real(*a, **k)
+    monkeypatch.setattr(dl, "_finish", finish)
+    with pytest.raises(E.Corrupt):
+        dl.run()
+    assert not os.path.exists(t.dest) and not os.path.exists(t.part_path)
+
+
+def test_external_disk_is_recorded_only_after_it_is_written(server, tmp_path, monkeypatch):  # noqa: F811
+    """외장 디스크도 NAS 처럼, 디스크에 적힌 걸 확인한 곳까지만 받은 것으로 기록한다 (뽑혔다가 이어받을 때 구멍이 나지 않게)."""
+    import drivepull.disk as D
+    monkeypatch.setattr(D, "is_external", lambda p: True)
+    monkeypatch.setattr(E, "SYNC_INTERVAL", 0.2)
+    Handler.delay = 0.02
+    dl = E.SegmentedDownload(task(tmp_path), Src(server), 4, threading.Event())
+    assert dl.sync and not dl.remote and dl.run() is True and dl.syncs >= 1

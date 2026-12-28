@@ -366,7 +366,7 @@ def test_long_names_fit_on_a_nas(monkeypatch, tmp_path):
     it = DriveItem("a", "가" * 120 + ".mov", size=1)
     here = svc.plan([(it, "나" * 120)], str(tmp_path), True, False)[0]
     assert os.path.basename(here.dest) == it.name
-    monkeypatch.setattr(SV, "is_network_path", lambda p: True)
+    monkeypatch.setattr(SV, "name_limit", lambda p: 225)
     t = svc.plan([(it, "나" * 120)], str(tmp_path), True, False)[0]
     folder, name = t.dest.split(os.sep)[-2:]
     assert len(folder.encode()) <= 225 and len((os.path.basename(t.state_path)).encode()) <= 255

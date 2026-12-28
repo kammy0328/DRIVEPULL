@@ -215,6 +215,11 @@ def test_real_drive_unplugged_while_downloading(disk, server, monkeypatch):  # n
     monkeypatch.setattr(E, "NET_WAITS", (0.5,))
     monkeypatch.setattr(E, "REWIND", 1 << 20)
     assert not D.is_network_path(disk.path) and not D.volume_missing(disk.path + "/a")
+    assert D.is_external(disk.path + "/a") and not D.is_external(os.path.expanduser("~/a"))
+    assert D.name_limit(disk.path) == (225 if disk.fs == "HFS+" else 0)
+    began = time.monotonic()
+    assert E.preallocate(disk.path + "/big", 400 << 20) == (disk.fs == "APFS") and time.monotonic() - began < 1
+    os.remove(disk.path + "/big")
     Handler.delay = 0.05
     m = DownloadManager(S(), lambda t: Src(server), None)
     t = Task(name="a.mov", dest=disk.path + "/촬영/a.mov", source={"id": "a"}, size=SIZE, md5=MD5)

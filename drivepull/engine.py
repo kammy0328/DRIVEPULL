@@ -29,6 +29,7 @@ from .store import save_json, typed
 
 CHUNK = 1 << 20            # 1 MiB 단위로 읽기
 MIN_SPLIT = 4 << 20        # 구간을 나눌 최소 크기
+BLOCK = 64 << 20           # 빈 자리를 건너뛰어 쓸 수 없는 드라이브(exFAT 등)에서 앞에서부터 차례로 받는 조각의 크기
 MAX_RETRY = 10
 STATE_SAVE_INTERVAL = 1.0
 AUTO_START = 8             # 자동 조절 시작 연결 수 (이전 고정 기본값과 같음)
@@ -395,20 +396,25 @@ def preallocate(path: str, size: int) -> bool:
 
     Python 의 truncate() 는 Windows 에서 늘린 만큼 0을 실제로 써서 40GB면 수십 초가 걸린다.
     sparse 지정 후 SetEndOfFile 로 크기만 바꾼다.
+    빈 자리를 건너뛰어 쓸 수 없는 드라이브(exFAT, HFS+, 종류를 모르는 NAS)면 False: 앞에서부터 받아야 한다.
     """
+    if sys.platform == "darwin":
+        from . import mac
+        try:
+            if mac.mount_of(path)[1] != "apfs":
+                open(fs_path(path), "wb").close()       # HFS+ 는 크기를 늘리는 것만으로 0 을 다 채움 (2GB 에 10초)
+                return False
+        except OSError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
     with open(fs_path(path), "wb") as f:
         if sys.platform == "win32":
             sparse = _set_sparse(f, True)
             if _win_set_eof(f, size):
                 return sparse
         f.truncate(size)
-    if sys.platform == "darwin":
-        from . import mac
-        try:
-            return mac.mount_of(path)[1] not in ("exfat", "msdos", "hfs")
-        except Exception:  # noqa: BLE001
-            pass
-    return True
+        return True
 
 
 HDD_MAX_CONNS = 4
@@ -728,8 +734,11 @@ class SegmentedDownload:
         self._prefetch = None   # (구간, 시작 위치, 응답): 첫 요청 응답을 첫 구간에 그대로 사용
         # NAS 에 바로 받을 때는 Windows 가 아직 NAS 로 보내지 않은 데이터가 있을 수 있다. 그 상태에서 연결이 끊기면
         # 그 데이터는 사라지므로, "NAS 에 확실히 적힌 곳"까지만 진행 상태로 기록한다.
-        from .disk import is_network_path
-        self.sync = is_network_path(task.part_path)
+        # 외장 디스크도 같다: 뽑히는 순간 아직 적히지 않은 데이터가 사라진다.
+        from .disk import is_external, is_network_path
+        self.remote = is_network_path(task.part_path)
+        self.sync = self.remote or is_external(task.part_path)
+        self.blocks = False     # 앞에서부터 조각을 차례로 받음 (BLOCK)
         self._sync_fh = None
         self._sync_cost = 0.0
         self.syncs = 0          # NAS 에 적혔는지 확인한 횟수와 가장 오래 걸린 시간 (로그용)
@@ -777,8 +786,10 @@ class SegmentedDownload:
                     return False
                 log.info("PC 가 갑자기 꺼졌던 파일: 마지막 1분치를 다시 받음: %s", self.task.name)
                 segs = safe
+        self.blocks = bool(st.get("blocks"))
         try:
-            if os.path.getsize(fs_path(self.task.part_path)) != size:
+            have = os.path.getsize(fs_path(self.task.part_path))
+            if have != size and not self.blocks:
                 return False
         except FileNotFoundError as e:
             if really_missing(self.task.part_path):
@@ -793,10 +804,17 @@ class SegmentedDownload:
             return False
         if safe:
             self._marks = [(float("-inf"), [list(x) for x in safe])]
+        if self.blocks:
+            self.segs.sort(key=lambda sg: sg.start)
+            for sg in self.segs:            # 파일이 받는 만큼 커지므로, 파일 크기보다 뒤는 적히지 못한 부분
+                sg.pos = max(sg.start, min(sg.pos, have))
         if self.task.rewind:
             # 저장 위치가 끊겨서 멈췄던 파일: 끊기는 순간 적히지 못한 부분이 있을 수 있어서 구간 끝을 조금씩 다시 받음
+            last = max((sg.start for sg in self.segs if sg.pos > sg.start), default=0)
             for sg in self.segs:
-                sg.pos = max(sg.start, sg.pos - REWIND)
+                # 조각이 많을 때 다 받은 지 오래된 조각까지 되돌리지는 않음
+                if not self.blocks or sg.pos <= sg.end or last - sg.start <= 4 * BLOCK:
+                    sg.pos = max(sg.start, sg.pos - REWIND)
         return True
 
     def _save_state(self, flushed: bool = False) -> None:
@@ -814,7 +832,7 @@ class SegmentedDownload:
         if self._sync_fh is not None:
             began = time.monotonic()
             try:
-                flush_file(self._sync_fh.fileno(), True)     # 여기까지 받은 건 NAS 에 확실히 적힘
+                flush_file(self._sync_fh.fileno(), True)     # 여기까지 받은 건 NAS(외장 디스크)에 확실히 적힘
             except OSError as e:
                 self.lost = True
                 self._fail(storage_error(e, opened=True))
@@ -825,12 +843,14 @@ class SegmentedDownload:
         st = {"id": self._content_id(), "size": self.size, "segments": segs, "boot": boot_time(), "old": old}
         if flushed:
             st["flushed"] = True
+        if self.blocks:
+            st["blocks"] = True
         tmp = self.task.state_path + ".tmp"
         began = time.monotonic()
         try:
             with open(fs_path(tmp), "w", encoding="utf-8") as f:
                 json.dump(st, f)
-                if not self.sync:
+                if not self.remote:
                     f.flush()
                     flush_file(f.fileno())     # 이름만 바뀌고 내용이 안 적힌 채 정전되면 기록이 통째로 사라짐
             os.replace(fs_path(tmp), fs_path(self.task.state_path))
@@ -1229,15 +1249,16 @@ class SegmentedDownload:
 
         if not resumed:
             self._clear_state()
-            if not preallocate(t.part_path, size):
-                t.note = "이 드라이브(exFAT 등)는 sparse 파일을 지원하지 않아 초반 속도가 느릴 수 있음"
-            n = max(1, min(self.connections, size // self.min_split or 1))
-            step = size // n
-            self.segs = []
-            for i in range(n):
-                a = i * step
-                b = size - 1 if i == n - 1 else (i + 1) * step - 1
-                self.segs.append(_Seg(a, b))
+            # exFAT·HFS+ 는 파일 뒤쪽에 먼저 쓰면 그 앞을 모두 0 으로 채우느라 한참 멈춘다 (2GB 에 6초, 40GB 면 몇 분).
+            # 그런 드라이브에서는 파일을 크게 나누지 않고 앞에서부터 조각을 차례로 받는다.
+            self.blocks = not preallocate(t.part_path, size)
+            if self.blocks:
+                step = max(BLOCK, -(-size // 4000))
+                self.segs = [_Seg(a, min(size, a + step) - 1) for a in range(0, size, step)]
+            else:
+                n = max(1, min(self.connections, size // self.min_split or 1))
+                step = size // n
+                self.segs = [_Seg(i * step, size - 1 if i == n - 1 else (i + 1) * step - 1) for i in range(n)]
             self._save_state()
         if first is not None:
             seg0 = next((sg for sg in self.segs if sg.start == 0 and sg.remaining > 0 and sg.pos == 0), None)
@@ -1455,6 +1476,9 @@ class SegmentedDownload:
                         _set_sparse(f, False)
                 except OSError:
                     pass
+            if self.size is not None and os.path.getsize(fs_path(t.part_path)) != self.size:
+                self._reset()
+                raise Corrupt("저장된 파일의 크기가 달라서 처음부터 다시 받아야 합니다")
             with open(fs_path(t.part_path), "r+b") as f:
                 flush_file(f.fileno(), self.sync)     # 다 받았다고 하기 전에 저장 위치에 끝까지 적혔는지 확인 (작은 파일도: 1~몇 ms)
             dest = place_file(t.part_path, t.dest)

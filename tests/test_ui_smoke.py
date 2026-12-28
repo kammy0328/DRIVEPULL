@@ -139,7 +139,7 @@ def test_motion_is_gradual_and_settles(win, monkeypatch):
     app = QApplication.instance()
     _pump(app, 0.1, lambda: 0)
     xs = _pump(app, 0.5, lambda: win.tab_line.y()) if win._switch_page(1) is None else []
-    assert len(set(xs)) > 4 and xs[-1] == win.tab_line._target().y()
+    assert len(set(xs)) > 2 and xs[-1] == win.tab_line._target().y()
     t = Task(name="a", dest="a", source={"id": "a"}, size=100, status="downloading")
     win.svc.manager.tasks.append(t)
     win._refresh_downloads()

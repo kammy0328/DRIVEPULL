@@ -10,15 +10,12 @@ from typing import Iterable
 
 from .auth import GoogleAuth
 from .config import COPIES_PATH, HISTORY_PATH, QUEUE_PATH, WATCH_PATH, Settings
-from .disk import is_network_path, shortage
+from .disk import is_network_path, name_limit, shortage
 from .drive import COPY_PREFIX, ApiSource, DriveAPI, DriveItem, PublicSource, cut_name, list_link
 from .engine import UNFINISHED, DownloadError, DownloadManager, Listing, Task
 from .log import log
 from .store import CopyRegistry, History
 from .watch import Watcher
-
-
-NAS_NAME = 225       # NAS 의 이름 한도 255바이트에서 ".drivepull.json" 과 번호 " (12)" 자리를 뺀 것
 
 
 def underscore(name: str) -> str:
@@ -156,7 +153,8 @@ class Service:
         tasks = []
         used: set[str] = set()
         files, folders = [], set()
-        fit = (lambda x: cut_name(x, NAS_NAME)) if is_network_path(save_dir) else (lambda x: x)
+        limit = name_limit(save_dir)
+        fit = (lambda x: cut_name(x, limit)) if limit else (lambda x: x)
         for it, rel_dir in selected:
             if it.is_folder or it.unsupported:
                 continue
