@@ -83,6 +83,7 @@ class SettingsDialog(QDialog):
         for box in (self.conns, self.files, self.limit):
             box.lineEdit().setTextMargins(10, 0, 0, 0)
             box.setMinimumWidth(150)
+            form.labelForField(box).setMinimumHeight(box.sizeHint().height())      # 글자를 칸의 가운데 높이에
         lay.addLayout(form)
         self._auto_toggled(self.auto.isChecked())
         self.small = check(lay, "small_parallel", "작은 파일은 여러 개를 동시에 받기",
