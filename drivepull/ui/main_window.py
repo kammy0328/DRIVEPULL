@@ -1922,12 +1922,8 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QApplication
         icon = QApplication.windowIcon()
         if icon.isNull():
-            from PySide6.QtGui import QIcon, QPixmap
-
-            from .logo import app_icon
-            icon = QIcon()
-            for px in (18, 36, 54):         # 맥 메뉴 막대 (독 아이콘은 앱에 든 것을 그대로 쓰려고 창 아이콘을 정하지 않음)
-                icon.addPixmap(QPixmap.fromImage(app_icon(px)))
+            from .logo import menu_bar_icon      # 맥 메뉴 막대 (독 아이콘은 앱에 든 것을 그대로 쓰려고 창 아이콘을 정하지 않음)
+            icon = menu_bar_icon()
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip("DRIVEPULL")
         self.tray.messageClicked.connect(self._bring_front)

@@ -151,7 +151,6 @@ QLabel {{ background: transparent; }}
 #toast {{ background: {SURFACE_HI}; border: 1px solid {SURFACE_LINE}; border-radius: 14px; }}
 #toast[error="true"] {{ background: #33201e; border-color: {_alpha(ERR, 0.7)}; }}
 #strong {{ font-weight: 600; }}
-#side {{ background: {_alpha("#ffffff", 0.025)}; border: none; border-right: 1px solid {_alpha("#ffffff", 0.06)}; }}
 #pageTitle {{ font-size: 24px; font-weight: 700; }}
 #card {{ background: {GLASS}; border: 1px solid {HAIR}; border-radius: 16px; }}
 QPushButton#nav {{

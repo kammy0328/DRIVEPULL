@@ -275,3 +275,13 @@ def test_stuck_storage_is_shown(win):
     t.disk_stuck = False
     win._refresh_downloads()
     assert "응답 없음" not in row.text(5)
+
+
+def test_side_panel_has_no_square_behind_it(win):
+    """왼쪽 둥근 판 뒤로 네모난 바탕과 세로줄이 비쳐 보였음."""
+    from drivepull.ui import style
+    side = next(w for w in win.findChildren(object, "side"))
+    im = win.centralWidget().grab().toImage()
+    k = im.devicePixelRatio()
+    right, top = side.geometry().right(), side.geometry().top()
+    assert im.pixelColor(int(right * k), int((top + 1) * k)).name() == style.CANVAS

@@ -48,6 +48,24 @@ def app_icon(size: int) -> QImage:
     return im
 
 
+def menu_bar_icon():
+    """맥 메뉴 막대용: 배경 없이 모양만. 밝은·어두운 메뉴 막대에 맞춰 맥이 색을 정한다."""
+    from PySide6.QtGui import QIcon, QPixmap
+    icon = QIcon()
+    for scale in (1, 2, 3):
+        im = QImage(18 * scale, 18 * scale, QImage.Format_ARGB32)
+        im.fill(Qt.transparent)
+        p = QPainter(im)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(scale, scale)
+        draw_mark(p, QRectF(2, 3, 14, 12.5), "#000000", scale == 1)
+        p.end()
+        im.setDevicePixelRatio(scale)
+        icon.addPixmap(QPixmap.fromImage(im))
+    icon.setIsMask(True)
+    return icon
+
+
 class LogoMark(QWidget):
     def __init__(self, size: int = 20, color: str = style.TEXT, parent=None):
         super().__init__(parent)
