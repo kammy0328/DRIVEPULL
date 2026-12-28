@@ -199,6 +199,17 @@ def selftest_mac() -> int:
     check("browser", lambda: isinstance(mac.default_browser(), str))
     check("bundle", lambda: mac.bundle().endswith("Drivepull.app") and mac.can_replace(mac.bundle()))
     check("app_message_box", lambda: QMessageBox.__name__ == "_AppBox")
+
+    def https():
+        import requests
+        return requests.get("https://www.google.com/generate_204", timeout=30).status_code == 204
+
+    def login_parts():
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        return bool(Credentials and InstalledAppFlow)
+    check("https", https)                       # 앱 안에 인증서 목록이 들어갔는지
+    check("login_parts", login_parts)
     bad = [k for k, v in out.items() if v is not True and not (k == "disk" and v == "모름")]
     print(f"result={'실패 ' + str(bad) if bad else 0} {out} arch={mac.arch()} browser={mac.default_browser()!r}", flush=True)
     return 10 if bad else 0

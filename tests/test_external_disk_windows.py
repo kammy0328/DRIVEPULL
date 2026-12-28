@@ -54,11 +54,11 @@ def test_unplugged_while_downloading(disk, server, monkeypatch):  # noqa: F811
     monkeypatch.setattr(E, "SYNC_INTERVAL", 0.5)
     print("external:", D.is_external(disk.root), "network:", D.is_network_path(disk.root))
     assert D.is_external(disk.root) and not D.is_external(os.environ["SystemDrive"] + "\\x")
-    Handler.delay = 0.05
+    Handler.delay = 0.25             # 디스크를 떼는 데 몇 초 걸릴 때가 있어서, 그 전에 다 받지 않게
     m = DownloadManager(S(), lambda t: Src(server), None)
     t = Task(name="a.mov", dest=disk.root + "촬영\\a.mov", source={"id": "a"}, size=SIZE, md5=MD5)
     m.add([t])
-    assert wait(lambda: t.done_bytes > 5 << 20, 30), (t.status, t.error)
+    assert wait(lambda: t.done_bytes > 3 << 20, 60), (t.status, t.error)
     disk.unplug()
     assert wait(lambda: t.status == "offline", 60), (t.status, t.error)
     print("after unplug:", ascii(t.error))
