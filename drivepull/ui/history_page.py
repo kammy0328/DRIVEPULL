@@ -7,13 +7,15 @@ import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from ..config import MAC
 from . import style
 from .columns import Columns
 from .glass import EmptyState, Panel
-from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal, safe_lt
+from .msgbox import QMessageBox
+from .widgets import NumDelegate, fmt_size, make_icon, natural_key, off_screen, reveal, safe_lt
 
 FID = Qt.UserRole + 1
 SORT = Qt.UserRole + 2
@@ -97,6 +99,8 @@ class HistoryPage(QWidget):
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
         QShortcut(QKeySequence.Delete, self.tree, self.forget_selected, context=Qt.WidgetShortcut)
+        if MAC:                 # 맥 자판의 delete
+            QShortcut(QKeySequence(Qt.Key_Backspace), self.tree, self.forget_selected, context=Qt.WidgetShortcut)
         v.addWidget(Panel(self.tree), 1)
         self.empty = EmptyState("history")
         v.addWidget(self.empty, 1)
@@ -166,7 +170,9 @@ class HistoryPage(QWidget):
     def _open(self, q: QTreeWidgetItem):
         rec = self.h.get(q.data(0, FID)) or {}
         path = str(rec.get("path", ""))
-        got = reveal(path)
+        got = off_screen(reveal, path, slow=lambda: self.toast.emit("저장 위치의 응답을 기다리고 있어요"))
+        if got is None:
+            return
         if got == "folder":
             self.toast.emit("파일이 그 자리에 없어서 폴더만 열었어요 (옮겼거나 지웠을 수 있어요)", False)
         elif not got:

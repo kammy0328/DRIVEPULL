@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
 
 from .drive import safe_name
-from .engine import fs_path, human_size, replace_file
+from .disk import is_network_path
+from .engine import flush_file, fs_path, human_size, replace_file
 
 TMP_SUFFIX = ".drivepull_unzip"
 CHUNK = 4 << 20
@@ -260,6 +261,7 @@ def extract(zip_path: str, stop: threading.Event | None = None,
             raise UnzipError(f"공간이 모자람 (필요 {human_size(total)}, 남음 {human_size(free)})")
 
         _rmtree(tmp)           # 지난번에 풀다 만 흔적
+        remote = is_network_path(parent)
         done = 0
         whole = total * (2 if check else 1) or 1
 
@@ -290,7 +292,7 @@ def extract(zip_path: str, stop: threading.Event | None = None,
                         tick(len(b))
                     if check:
                         out.flush()
-                        os.fsync(out.fileno())      # 확인하기 전에 저장 위치에 끝까지 적히게 함 (NAS 등)
+                        flush_file(out.fileno(), remote)      # 확인하기 전에 저장 위치에 끝까지 적히게 함 (NAS 등)
                 try:
                     stamp = time.mktime(info.date_time + (0, 0, -1))
                     os.utime(fs_path(out_path), (stamp, stamp))

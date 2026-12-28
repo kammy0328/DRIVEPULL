@@ -195,7 +195,7 @@ def auth(tmp_path, monkeypatch):
 
 
 def test_plain_token_is_encrypted_on_first_load(auth, tmp_path, monkeypatch):
-    monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", lambda self: None)
+    monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", lambda self, creds: None)
     a = auth.GoogleAuth()
     assert a.load() and a.logged_in
     assert not (tmp_path / "token.json").exists()           # 평문 파일은 남기지 않음
@@ -203,7 +203,7 @@ def test_plain_token_is_encrypted_on_first_load(auth, tmp_path, monkeypatch):
     if sys.platform == "win32":
         assert b"secret-refresh" not in blob
     a.email = "me@example.com"
-    a._save()
+    a._save(a.creds)
     b = auth.GoogleAuth()
     assert b.load() and b.creds.refresh_token == "1//secret-refresh" and b.email == "me@example.com"
     b.creds = None
@@ -217,10 +217,10 @@ def test_expired_login_is_reported_not_silent(auth, monkeypatch):
     from drivepull.drive import DriveAPI
     from drivepull.engine import DownloadError, TransientError, is_network_error
 
-    def expired(self):
+    def expired(self, creds):
         raise RefreshError("invalid_grant: Token has been expired or revoked.")
 
-    def offline(self):
+    def offline(self, creds):
         raise TransportError("no route")
 
     monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", offline)
@@ -311,10 +311,10 @@ def test_expired_login_is_told_once_and_server_hiccup_is_not_expiry(auth, tmp_pa
     from drivepull.drive import DriveAPI
     from drivepull.engine import TransientError
 
-    def hiccup(self):
+    def hiccup(self, creds):
         raise RefreshError("server error", retryable=True)
 
-    def expired(self):
+    def expired(self, creds):
         raise RefreshError("invalid_grant")
 
     monkeypatch.setattr(auth.GoogleAuth, "_ensure_valid", hiccup)

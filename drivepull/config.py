@@ -11,7 +11,9 @@ from pathlib import Path
 from .store import save_json
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.17.1"
+APP_VERSION = "0.18.0"
+MAC = sys.platform == "darwin"
+MY_PC = "내 맥" if MAC else "내 PC"
 
 
 def app_dir() -> Path:
@@ -28,7 +30,7 @@ def app_dir() -> Path:
 
 SETTINGS_PATH = app_dir() / "settings.json"
 QUEUE_PATH = app_dir() / "queue.json"
-TOKEN_PATH = app_dir() / "token.bin"            # 로그인 정보 (Windows 계정으로 암호화)
+TOKEN_PATH = app_dir() / "token.bin"            # 로그인 정보 (Windows 는 계정으로 암호화, 맥은 이 계정만 읽을 수 있는 파일)
 LEGACY_TOKEN_PATH = app_dir() / "token.json"    # 0.11 까지 쓰던 평문 파일: 읽은 뒤 암호화하고 지움
 CLIENT_SECRET_PATH = app_dir() / "client_secret.json"
 HISTORY_PATH = app_dir() / "history.json"
@@ -47,7 +49,7 @@ class Settings:
     cleanup_on_exit: bool = True     # 종료 시 받다 만 파일 정리
     folder_underscore: bool = True   # 저장할 때 폴더 이름의 띄어쓰기를 _ 로
     keep_awake: bool = True          # 다운로드 중 PC 절전 방지
-    notify_done: bool = True         # 다운로드 끝나면 Windows 알림
+    notify_done: bool = True         # 다운로드 끝나면 Windows·맥 알림
     check_updates: bool = True       # 새 버전 자동 확인·미리 받기
     watch_minutes: int = 10          # 링크 감시 확인 간격(분)
     watch_in_tray: bool = False      # 감시 중이면 창을 닫아도 트레이에서 계속

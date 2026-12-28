@@ -1,4 +1,4 @@
-"""화면 움직임. 사용자가 한 동작의 결과를 보여줄 때만 쓰고, Windows 에서 애니메이션을 꺼두면 바로 바뀐다."""
+"""화면 움직임. 사용자가 한 동작의 결과를 보여줄 때만 쓰고, Windows 나 맥에서 애니메이션을 꺼두면 바로 바뀐다."""
 from __future__ import annotations
 
 import functools
@@ -14,6 +14,12 @@ from . import style
 @functools.lru_cache(maxsize=1)
 def enabled() -> bool:
     """Windows 설정 > 접근성 > 시각 효과 > 애니메이션 효과."""
+    if sys.platform == "darwin":
+        from .. import mac
+        try:
+            return not mac.reduce_motion()
+        except Exception:  # noqa: BLE001
+            return True
     if sys.platform != "win32":
         return True
     try:

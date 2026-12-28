@@ -7,12 +7,12 @@ import platform
 import sys
 import threading
 
-from PySide6.QtCore import QByteArray, QObject, Qt, Signal
+from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import updater
-from .config import APP_NAME, APP_VERSION, Settings, app_dir
+from .config import APP_NAME, APP_VERSION, MAC, Settings, app_dir
 from .log import log
 from .log import setup as log_setup
 from .service import Service
@@ -162,9 +162,74 @@ def selftest_taskbar() -> int:
     return 0 if ok else 5
 
 
+def selftest_mac() -> int:
+    """CI: 맥 기능(드라이브 구분, 절전 방지, 독 진행률, 제목줄, 종료 신호)이 빌드된 앱에서 실제로 되는지. 성공 0."""
+    import subprocess
+
+    from PySide6.QtWidgets import QWidget
+
+    from . import mac
+    from .disk import is_network_path, volume_missing
+    from .engine import disk_is_hdd
+    from .ui.msgbox import QMessageBox
+    from .ui.taskbar import Taskbar
+    out = {}
+
+    def check(name, fn):
+        try:
+            out[name] = fn()
+        except Exception as e:  # noqa: BLE001
+            out[name] = f"오류 {e!r}"
+    app = App(sys.argv)
+    w = QWidget()
+    w.show()
+    app.processEvents()
+    check("mounts", lambda: len(mac.mounts()) > 0 and mac.mount_of(os.path.expanduser("~"))[2] is True)
+    check("home_is_local", lambda: not is_network_path(os.path.expanduser("~/x")))
+    check("missing_volume", lambda: volume_missing("/Volumes/no_such_disk/a.mov") and not volume_missing("/Users/a"))
+    check("disk", lambda: disk_is_hdd(os.path.expanduser("~")) is not None or "모름")
+    check("awake", lambda: mac.keep_awake(True) and "Drivepull" in subprocess.run(
+        ["/usr/bin/pmset", "-g", "assertions"], capture_output=True, text=True).stdout)
+    check("awake_off", lambda: mac.keep_awake(False) and "Drivepull" not in subprocess.run(
+        ["/usr/bin/pmset", "-g", "assertions"], capture_output=True, text=True).stdout)
+    check("dock", lambda: Taskbar().set(w, 0.42, "normal") and Taskbar().set(w, 0, "none"))
+    check("title_bar", lambda: mac.title_bar(int(w.winId()), (10, 10, 10)))
+    check("not_logout", lambda: mac.session_ending() is False)
+    check("motion", lambda: isinstance(mac.reduce_motion(), bool))
+    check("browser", lambda: isinstance(mac.default_browser(), str))
+    check("bundle", lambda: mac.bundle().endswith("Drivepull.app") and mac.can_replace(mac.bundle()))
+    check("app_message_box", lambda: QMessageBox.__name__ == "_AppBox")
+
+    def https():
+        import requests
+        return requests.get("https://www.google.com/generate_204", timeout=30).status_code == 204
+
+    def login_parts():
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        return bool(Credentials and InstalledAppFlow)
+    check("https", https)                       # 앱 안에 인증서 목록이 들어갔는지
+    check("login_parts", login_parts)
+    bad = [k for k, v in out.items() if v is not True and not (k == "disk" and v == "모름")]
+    print(f"result={'실패 ' + str(bad) if bad else 0} {out} arch={mac.arch()} browser={mac.default_browser()!r}", flush=True)
+    return 10 if bad else 0
+
+
 def dark_title(win) -> None:
     """창 제목줄을 바탕과 같은 색으로."""
     style.title_bar(win)
+
+
+class App(QApplication):
+    """맥의 ⌘Q·로그아웃은 창 닫기가 아니라 앱에 직접 온다. 창에 넘겨서 받던 파일을 정리하고 끝나게 한다."""
+    window = None
+
+    def event(self, e):
+        if MAC and e.type() == QEvent.Quit and self.window is not None:
+            e.ignore()
+            self.window.quit_requested()
+            return True
+        return super().event(e)
 
 
 def main() -> int:
@@ -182,12 +247,15 @@ def main() -> int:
             pass
     if len(sys.argv) >= 2 and sys.argv[1] == "--selftest-taskbar":
         return selftest_taskbar()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest-mac":
+        return selftest_mac()
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest-ui":
         return selftest_ui(sys.argv[2])
     log_setup()
     log.info("시작: Drivepull %s (%s, %s)", APP_VERSION, platform.platform(),
-             "설치판" if updater.is_installed() else "단일 실행 파일" if updater.is_frozen() else "소스")
-    app = QApplication(sys.argv)
+             "소스" if not updater.is_frozen() else "맥 앱" if MAC
+             else "설치판" if updater.is_installed() else "단일 실행 파일")
+    app = App(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     try:
@@ -196,7 +264,7 @@ def main() -> int:
         pass
     app.setQuitOnLastWindowClosed(False)   # 트레이로 숨긴 동안 안내 창을 닫아도 꺼지지 않게 (종료는 창이 직접)
     icon = resource("icon.ico")
-    if os.path.exists(icon):
+    if os.path.exists(icon) and not MAC:        # 맥은 앱에 든 아이콘을 그대로 (바꾸면 독 아이콘이 다른 앱보다 커짐)
         app.setWindowIcon(QIcon(icon))
 
     updater.cleanup_old()
@@ -215,7 +283,10 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
     single.activated.connect(win.bring_front)
+    app.window = win
     win.show()
+    if MAC:
+        app.applicationStateChanged.connect(win.app_state_changed)
     dark_title(win)
 
     # 저장된 로그인 토큰은 백그라운드에서 확인 (오프라인이어도 창이 바로 뜨게)

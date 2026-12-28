@@ -5,12 +5,13 @@ import time
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox, QToolButton, QTreeWidget,
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSpinBox, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import style
 from .columns import Columns
 from .glass import EmptyState, Panel
+from .msgbox import QMessageBox
 from .widgets import DOT_ROLE, NumDelegate, StatusDelegate, make_icon
 
 UID = Qt.UserRole + 1

@@ -43,6 +43,11 @@ def typed(cls, d) -> dict:
     return {k: v for k, v in d.items() if k in kinds and _fits(v, kinds[k])} if isinstance(d, dict) else {}
 
 
+def _flush(fd: int) -> None:
+    from .engine import flush_file          # engine 이 이 파일을 불러와서 여기서는 쓸 때 불러옴
+    flush_file(fd)
+
+
 _file_locks: dict[str, threading.Lock] = {}
 _file_locks_guard = threading.Lock()
 
@@ -67,7 +72,7 @@ def save_json(path, data, indent: Optional[int] = None) -> bool:
             with open(tmp, "w", encoding="utf-8", errors="replace") as f:
                 json.dump(data, f, ensure_ascii=False, indent=indent)
                 f.flush()
-                os.fsync(f.fileno())        # 내용이 디스크에 적히기 전에 이름만 바뀌면, 정전 때 빈 파일이 남는다
+                _flush(f.fileno())          # 내용이 디스크에 적히기 전에 이름만 바뀌면, 정전 때 빈 파일이 남는다
             for attempt in range(6):
                 try:
                     os.replace(tmp, path)

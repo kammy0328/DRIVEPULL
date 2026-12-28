@@ -13,3 +13,4 @@ build_dir/
 shots/
 old_setup/
 portable dir/
+!installer/*.spec

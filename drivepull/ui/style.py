@@ -151,7 +151,6 @@ QLabel {{ background: transparent; }}
 #toast {{ background: {SURFACE_HI}; border: 1px solid {SURFACE_LINE}; border-radius: 14px; }}
 #toast[error="true"] {{ background: #33201e; border-color: {_alpha(ERR, 0.7)}; }}
 #strong {{ font-weight: 600; }}
-#side {{ background: {_alpha("#ffffff", 0.025)}; border: none; border-right: 1px solid {_alpha("#ffffff", 0.06)}; }}
 #pageTitle {{ font-size: 24px; font-weight: 700; }}
 #card {{ background: {GLASS}; border: 1px solid {HAIR}; border-radius: 16px; }}
 QPushButton#nav {{
@@ -324,8 +323,18 @@ def assets_dir() -> str:
 
 
 def title_bar(win) -> None:
-    """창 제목줄을 바탕과 같은 색으로 (Windows 11. 그 전 버전은 어두운 제목줄까지만)."""
+    """창 제목줄을 바탕과 같은 색으로 (맥, Windows 11. Windows 10 은 어두운 제목줄까지만)."""
     import sys
+    if sys.platform == "darwin":
+        from PySide6.QtGui import QGuiApplication
+
+        from .. import mac
+        try:
+            if QGuiApplication.platformName() == "cocoa":
+                mac.title_bar(int(win.winId()), tuple(int(SIDE.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)))
+        except Exception:  # noqa: BLE001
+            pass
+        return
     if sys.platform != "win32":
         return
     try:

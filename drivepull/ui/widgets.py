@@ -5,10 +5,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from functools import lru_cache, wraps
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import (QEasingCurve, QEventLoop, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation,
+                            Signal)
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
@@ -52,6 +54,37 @@ def fmt_ago(ts: float) -> str:
     if s < 7 * 86400:
         return f"{s // 86400}일 전"
     return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+class _Done(QObject):
+    fired = Signal()
+
+
+def off_screen(fn, *args, slow=None):
+    """저장 위치에 물어보는 일을 뒤에서 한다. NAS 가 꺼져 있으면 수십 초씩 걸리는데 그동안 화면이 멈추지 않게.
+    fn 의 결과를 돌려주고, 기다리는 중에 앱이 끝나면 None. fn 에서 난 오류는 그대로 올린다. 오래 걸리면 slow() 를 부른다."""
+    got, done, loop = {}, _Done(), QEventLoop()
+
+    def run():
+        try:
+            got["v"] = fn(*args)
+        except Exception as e:  # noqa: BLE001
+            got["e"] = e
+        done.fired.emit()
+    done.fired.connect(loop.quit)
+    th = threading.Thread(target=run, daemon=True, name="disk")
+    th.start()
+    th.join(0.2)                    # 보통은 바로 끝남
+    if th.is_alive():
+        late = QTimer(singleShot=True, interval=800)
+        if slow is not None:
+            late.timeout.connect(slow)
+        late.start()
+        loop.exec()
+        late.stop()
+    if "e" in got:
+        raise got["e"]
+    return got.get("v")
 
 
 def reveal(path: str) -> str:
@@ -148,6 +181,7 @@ class ProgressDelegate(QStyledItemDelegate):
         self.shown: dict[str, float] = {}      # 화면에 그리는 값 (실제 값을 부드럽게 따라감)
         self.live: dict[str, tuple] = {}       # 지금 움직이는 줄만
         self.phase = 0.0
+        self._ticked = 0.0
         self.timer = QTimer(view, interval=33, timeout=self._tick)
 
     def wake(self, rows: dict | None = None, alive=None):
@@ -169,17 +203,21 @@ class ProgressDelegate(QStyledItemDelegate):
             for k in [k for k in self.shown if k not in alive]:
                 del self.shown[k]
         if live and self.view.isVisible() and not self.timer.isActive():
+            self._ticked = time.monotonic()
             self.timer.start()
 
     def _tick(self):
         busy = False
         on = motion.enabled()
+        now = time.monotonic()
+        frames = min(6.0, max(0.5, (now - self._ticked) / 0.033))     # 화면을 드물게 그리는 컴퓨터에서도 같은 시간에 따라감
+        self._ticked = now
         for uid, (val, st) in self.live.items():
             cur = self.shown.get(uid, val)
             if not on or val < cur - 0.02 or abs(val - cur) < 0.0005:
                 cur = val                      # 뒤로 가는 건(검증 시작, 처음부터 다시) 바로 바꿈
             else:
-                cur += (val - cur) * 0.14
+                cur += (val - cur) * (1 - 0.86 ** frames)
                 busy = True
             self.shown[uid] = cur
             busy = busy or (st in self.MOVING and on)

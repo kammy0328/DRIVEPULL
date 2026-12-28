@@ -3,6 +3,7 @@
 새 버전을 뒤에서 미리 받아 SHA-256 을 확인해 두고, 사용자가 누르면 앱을 끄고 설치한 뒤 다시 켠다.
 - 설치판: 설치 프로그램을 조용히 실행 (Program Files 라서 Windows 권한 확인 창이 한 번 뜸)
 - 단일 exe: 실행 중인 파일 이름을 바꾸고 그 자리에 새 파일을 놓음
+- 맥: dmg 안의 새 앱을 옆에 복사해 두고 앱 폴더를 통째로 바꿈 (mac.py)
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from .log import log
 
 LATEST = "https://api.github.com/repos/kammy0328/DRIVEPULL/releases/latest"
 SETUP, PORTABLE = "DRIVEPULL_Setup.exe", "DRIVEPULL.exe"
+DMG = "DRIVEPULL_Mac_{}.dmg"          # AppleSilicon | Intel
 OLD_SUFFIX = ".old"
 
 
@@ -30,12 +32,28 @@ def parse_version(v: str) -> tuple:
 
 
 def is_frozen() -> bool:
-    return bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
+    return bool(getattr(sys, "frozen", False)) and sys.platform in ("win32", "darwin")
+
+
+def can_apply() -> bool:
+    """앱 안에서 업데이트할 수 있는지. 맥은 앱이 있는 폴더에 쓸 수 있어야 함 (dmg 안에서 바로 켠 경우 등은 안 됨)."""
+    if sys.platform == "darwin":
+        from . import mac
+        return is_frozen() and mac.can_replace(mac.bundle())
+    return is_frozen()
+
+
+def asset_name(installed: bool) -> str:
+    if sys.platform == "darwin":
+        from . import mac
+        return DMG.format(mac.arch())
+    return SETUP if installed else PORTABLE
 
 
 def is_installed() -> bool:
     """설치 패키지로 설치한 앱인지 (설치 폴더에 제거 프로그램이 있음)."""
-    return is_frozen() and os.path.exists(os.path.join(os.path.dirname(sys.executable), "unins000.exe"))
+    return is_frozen() and sys.platform == "win32" \
+        and os.path.exists(os.path.join(os.path.dirname(sys.executable), "unins000.exe"))
 
 
 def pick(data: dict, current: str = APP_VERSION, installed: bool = False) -> Optional[dict]:
@@ -43,7 +61,7 @@ def pick(data: dict, current: str = APP_VERSION, installed: bool = False) -> Opt
     if not tag or parse_version(tag) <= parse_version(current):
         return None
     assets = {a.get("name", ""): a for a in data.get("assets", [])}
-    name = SETUP if installed else PORTABLE
+    name = asset_name(installed)
     a = assets.get(name) or {}
     url = a.get("browser_download_url", "")
     page = data.get("html_url", "")
@@ -137,7 +155,7 @@ class Updater:
                 return
             self.info = info
             log.info("새 버전 %s 발견", info["version"])
-            if not is_frozen() or not info["sha256"] or not info["url"]:
+            if not can_apply() or not info["sha256"] or not info["url"]:
                 self._set("found")
                 return
             self._set("downloading")
@@ -170,6 +188,8 @@ def relaunch(exe: Optional[str] = None) -> None:
 
 def apply(path: str, installed: Optional[bool] = None) -> bool:
     """새 버전을 적용하고 앱을 다시 켠다. 실패하거나 사용자가 권한 창에서 거절하면 지금 버전을 다시 켠다."""
+    if sys.platform == "darwin":
+        return _apply_mac(path)
     try:
         if is_installed() if installed is None else installed:
             import ctypes
@@ -186,6 +206,22 @@ def apply(path: str, installed: Optional[bool] = None) -> bool:
         log.error("업데이트 적용 실패: %s", e)
         relaunch()
         return False
+
+
+def _apply_mac(path: str) -> bool:
+    from . import mac
+    app = mac.bundle()
+    try:
+        mac.install(str(path), app)
+        return True
+    except OSError as e:
+        log.error("업데이트 적용 실패: %s", e)
+        return False
+    finally:
+        try:
+            mac.launch(app)
+        except OSError as e:
+            log.error("앱을 다시 켜지 못함: %s", e)
 
 
 def swap(exe: str, new: str) -> None:
@@ -220,6 +256,12 @@ def cleanup_old() -> None:
     except (OSError, ValueError):
         pass
     if not is_frozen():
+        return
+    if sys.platform == "darwin":
+        from . import mac
+        app = mac.bundle()
+        if app:
+            threading.Thread(target=mac.cleanup, args=(app,), daemon=True).start()
         return
     old = sys.executable + OLD_SUFFIX
 

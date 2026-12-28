@@ -74,7 +74,8 @@ class Columns(QObject):
             return
         hh = self.view.header()
         others = sum(hh.sectionSize(c) for c in range(self.view.columnCount()) if c != self.fill_col)
-        w = max(170, self.view.viewport().width() - others - 2)
+        extra = getattr(self, "name_extra", 0)          # 이름 앞의 썸네일. 좁은 화면에서도 이름은 읽을 수 있게 하고 옆으로 넘겨 보게 함
+        w = max(170 + (extra + 70 if extra else 0), self.view.viewport().width() - others - 2)
         self._with_prog(lambda: self.view.setColumnWidth(self.fill_col, w))
 
     def fit(self, col: int):

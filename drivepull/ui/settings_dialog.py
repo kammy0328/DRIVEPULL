@@ -4,14 +4,15 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout)
+                               QLineEdit, QPushButton, QSpinBox, QVBoxLayout)
 
 from ..auth import import_client_secret, load_client_config
-from ..config import APP_VERSION, Settings
+from ..config import APP_VERSION, MAC, MY_PC, Settings
 from ..disk import is_network_path
 from ..log import log_path
 from . import style
 from .glass import GlassFrame, Swatches, Switch
+from .msgbox import QMessageBox
 from .widgets import ElideLabel, reveal
 
 
@@ -82,6 +83,7 @@ class SettingsDialog(QDialog):
         for box in (self.conns, self.files, self.limit):
             box.lineEdit().setTextMargins(10, 0, 0, 0)
             box.setMinimumWidth(150)
+            form.labelForField(box).setMinimumHeight(box.sizeHint().height())      # 글자를 칸의 가운데 높이에
         lay.addLayout(form)
         self._auto_toggled(self.auto.isChecked())
         self.small = check(lay, "small_parallel", "작은 파일은 여러 개를 동시에 받기",
@@ -92,7 +94,7 @@ class SettingsDialog(QDialog):
         self.quota = check(lay, "quota_copy_fallback", "구글 제한에 걸리면 내 드라이브 임시 사본으로 받기",
                            "사본은 다 받거나 취소하면 자동으로 지워요")
         self.resume = check(lay, "resume_on_start", "앱을 켜면 받던 파일 이어받기",
-                            "앱이나 PC가 꺼질 때 받고 있던 파일을 다음에 켰을 때 자동으로 이어받아요. 직접 멈춘 파일은 그대로 둬요.")
+                            f"앱이나 {'맥이' if MAC else 'PC가'} 꺼질 때 받고 있던 파일을 다음에 켰을 때 자동으로 이어받아요. 직접 멈춘 파일은 그대로 둬요.")
         self.cleanup = check(lay, "cleanup_on_exit", "종료할 때 받다 만 파일을 지울지 묻기", "끄면 항상 남겨서 다음에 이어받아요")
 
         lay = card(left, "zip 파일")
@@ -120,10 +122,10 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
 
         lay = card(right, "앱")
-        self.awake = check(lay, "keep_awake", "받는 동안 PC 절전 막기", "화면은 꺼져도 돼요")
-        self.notify = check(lay, "notify_done", "다 받으면 Windows 알림")
+        self.awake = check(lay, "keep_awake", f"받는 동안 {'맥이 잠들지 않게 하기' if MAC else 'PC 절전 막기'}", "화면은 꺼져도 돼요")
+        self.notify = check(lay, "notify_done", "다 받으면 알림" if MAC else "다 받으면 Windows 알림")
         self.updates = check(lay, "check_updates", "새 버전 자동으로 확인하고 미리 받아두기", "설치는 직접 누를 때만 해요")
-        self.in_tray = check(lay, "watch_in_tray", "링크 감시 중이면 창을 닫아도 트레이에서 계속")
+        self.in_tray = check(lay, "watch_in_tray", f"링크 감시 중이면 창을 닫아도 {'메뉴 막대' if MAC else '트레이'}에서 계속")
 
         lay = card(right, "구글 연결")
         row = QHBoxLayout()
@@ -143,9 +145,9 @@ class SettingsDialog(QDialog):
 
         lay = card(right, "NAS 저장")
         self.stage_dir = settings.stage_dir
-        self.stage = Switch("NAS에 저장할 때 내 PC에 먼저 받고 옮기기")
+        self.stage = Switch(f"NAS에 저장할 때 {MY_PC}에 먼저 받고 옮기기")
         self.stage.setToolTip("네트워크 드라이브에 바로 받으면 느리거나 중간에 끊기는 경우에 써요.\n"
-                              "내 PC의 임시 폴더에 다 받은 뒤 NAS로 옮겨요. 임시 폴더가 있는 드라이브에 받는 파일만큼 빈 공간이 필요해요.")
+                              f"{MY_PC}의 임시 폴더에 다 받은 뒤 NAS로 옮겨요. 임시 폴더가 있는 드라이브에 받는 파일만큼 빈 공간이 필요해요.")
         self.stage.setChecked(bool(settings.stage_network and settings.stage_dir))
         self.stage.toggled.connect(self._stage_toggled)
         lay.addWidget(self.stage)
@@ -199,12 +201,12 @@ class SettingsDialog(QDialog):
         self.stage_lbl.setText(self.stage_dir or "임시 폴더를 고르지 않았어요")
 
     def _pick_stage(self) -> bool:
-        d = QFileDialog.getExistingDirectory(self, "임시 폴더 선택 (내 PC의 빠른 드라이브)", self.stage_dir)
+        d = QFileDialog.getExistingDirectory(self, f"임시 폴더 선택 ({MY_PC}의 빠른 드라이브)", self.stage_dir)
         if not d:
             return False
         d = os.path.normpath(d)
         if is_network_path(d):
-            QMessageBox.warning(self, "임시 폴더", "임시 폴더는 NAS가 아닌 내 PC의 드라이브에서 골라 주세요.")
+            QMessageBox.warning(self, "임시 폴더", f"임시 폴더는 NAS가 아닌 {MY_PC}의 드라이브에서 골라 주세요.")
             return False
         self.stage_dir = d
         self._show_stage()
