@@ -1,0 +1,31 @@
+name: mac-probe
+on:
+  push:
+    branches: [mac-probe]
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Probe
+        run: python -u tools/mac_probe.py
+        timeout-minutes: 12
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        with: { name: "screen-${{ matrix.os }}", path: /tmp/screen.png }
+        continue-on-error: true
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q --prefer-binary "PySide6==6.11.3" -r requirements.txt pytest pyinstaller
+          pip list | grep -iE "pyside|crypt|cffi|inflate|pyinst"
+      - name: Test
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: python -m pytest -q tests -o faulthandler_timeout=90
