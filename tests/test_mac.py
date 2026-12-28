@@ -194,11 +194,23 @@ class Disk:
         raise AssertionError(f"{a}: {r.stderr}")
 
     def plug(self):
-        self.sh("hdiutil", "attach", self.img, "-nobrowse")
+        self.dev = self.sh("hdiutil", "attach", self.img, "-nobrowse").split()[0]        # /dev/disk4
         assert os.path.ismount(self.path)
 
     def unplug(self):
-        self.sh("hdiutil", "detach", "-force", self.path)
+        """macOS 26 의 APFS 는 쓰는 중이면 -force 여도 한 번에 떼어지지 않아서, 볼륨부터 강제로 내린다."""
+        for _ in range(5):
+            subprocess.run(["diskutil", "unmount", "force", self.path], capture_output=True)
+            r = subprocess.run(["hdiutil", "detach", "-force", self.dev], capture_output=True, text=True)
+            if not os.path.ismount(self.path):
+                break
+            print("detach:", r.stderr.strip())
+        assert not os.path.ismount(self.path)
+        for _ in range(20):         # 다시 붙이기 전에 장치까지 완전히 떨어지게
+            if self.img not in subprocess.run(["hdiutil", "info"], capture_output=True, text=True).stdout:
+                return
+            subprocess.run(["hdiutil", "detach", "-force", self.dev], capture_output=True)
+            time.sleep(0.5)
 
 
 @pytest.fixture(params=["APFS", "ExFAT", "HFS+"])
@@ -206,7 +218,7 @@ def disk(request, tmp_path):
     d = Disk(tmp_path, request.param)
     d.fs = request.param
     yield d
-    subprocess.run(["hdiutil", "detach", "-force", d.path], capture_output=True)
+    d.unplug()
 
 
 @on_mac
