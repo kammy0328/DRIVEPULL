@@ -87,7 +87,7 @@ dmg 를 열고 Drivepull 을 응용 프로그램 폴더로 끌어다 놓음. App
 - 외장 디스크나 NAS 가 빠지면(`/Volumes/이름` 이 사라짐) "저장 위치 끊김"으로 기다렸다가 다시 연결되면 이어받음
 - 설정·대기열·로그는 `~/Library/Application Support/DRIVEPULL/`. 로그인 정보는 이 계정만 읽을 수 있는 파일로 저장
 
-`drivepull/config.py` 의 `APP_VERSION` 을 올려서 main 에 푸시하면 빌드·설치 검사 후 해당 버전 Release 가 자동 생성됨 (Windows 와 맥 두 종류가 모두 통과해야 올라감).
+`drivepull/config.py` 의 `APP_VERSION` 을 올려서 main 에 푸시하면 빌드·설치 검사 후 해당 버전 Release 가 자동 생성됨 (Windows 와 인텔 맥이 통과하면 올라가고, 애플 실리콘용은 만들어지는 대로 같은 Release 에 붙음).
 
 설정·대기열·로그(`drivepull.log`)는 `%APPDATA%\DRIVEPULL\` 에 저장됨. 로그인 정보(`token.bin`)는 Windows 계정으로만 풀리게 암호화(DPAPI)해서 저장하고, 0.11 까지의 평문 `token.json` 은 처음 실행할 때 암호화한 뒤 지움.
 

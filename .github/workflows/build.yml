@@ -116,7 +116,7 @@ jobs:
             dist/DRIVEPULL_Setup.exe
 
   # 맥: 인텔과 애플 실리콘을 각각 그 맥에서. 맥 실행기는 부족해서 15분 안에 배정되지 않고 취소될 때가 많다:
-  # 애플 실리콘은 macOS 15 와 26 에 같이 맡기고, 안 되면 한 번 더 맡긴다. 종류마다 하나만 되면 된다
+  # 애플 실리콘은 macOS 15 와 26 에 같이 맡기고, 둘 다 안 되면 네 번까지 다시 맡긴다. 하나만 되면 된다
   mac-intel:
     uses: ./.github/workflows/mac.yml
     with: { os: macos-15-intel, arch: Intel }
@@ -135,21 +135,50 @@ jobs:
     uses: ./.github/workflows/mac.yml
     with: { os: macos-26, arch: AppleSilicon }
     secrets: inherit
-  mac-arm-again:
+  mac-arm-15-2:
     needs: [mac-arm-15, mac-arm-26]
-    if: always() && needs.mac-arm-15.result != 'success' && needs.mac-arm-26.result != 'success'
+    if: always() && (needs.mac-arm-15.result == 'failure' || needs.mac-arm-15.result == 'cancelled') && (needs.mac-arm-26.result == 'failure' || needs.mac-arm-26.result == 'cancelled')
     uses: ./.github/workflows/mac.yml
-    with: { os: macos-latest, arch: AppleSilicon }
+    with: { os: macos-15, arch: AppleSilicon }
+    secrets: inherit
+  mac-arm-26-2:
+    needs: [mac-arm-15, mac-arm-26]
+    if: always() && (needs.mac-arm-15.result == 'failure' || needs.mac-arm-15.result == 'cancelled') && (needs.mac-arm-26.result == 'failure' || needs.mac-arm-26.result == 'cancelled')
+    uses: ./.github/workflows/mac.yml
+    with: { os: macos-26, arch: AppleSilicon }
+    secrets: inherit
+  mac-arm-15-3:
+    needs: [mac-arm-15-2, mac-arm-26-2]
+    if: always() && (needs.mac-arm-15-2.result == 'failure' || needs.mac-arm-15-2.result == 'cancelled') && (needs.mac-arm-26-2.result == 'failure' || needs.mac-arm-26-2.result == 'cancelled')
+    uses: ./.github/workflows/mac.yml
+    with: { os: macos-15, arch: AppleSilicon }
+    secrets: inherit
+  mac-arm-26-3:
+    needs: [mac-arm-15-2, mac-arm-26-2]
+    if: always() && (needs.mac-arm-15-2.result == 'failure' || needs.mac-arm-15-2.result == 'cancelled') && (needs.mac-arm-26-2.result == 'failure' || needs.mac-arm-26-2.result == 'cancelled')
+    uses: ./.github/workflows/mac.yml
+    with: { os: macos-26, arch: AppleSilicon }
+    secrets: inherit
+  mac-arm-15-4:
+    needs: [mac-arm-15-3, mac-arm-26-3]
+    if: always() && (needs.mac-arm-15-3.result == 'failure' || needs.mac-arm-15-3.result == 'cancelled') && (needs.mac-arm-26-3.result == 'failure' || needs.mac-arm-26-3.result == 'cancelled')
+    uses: ./.github/workflows/mac.yml
+    with: { os: macos-15, arch: AppleSilicon }
+    secrets: inherit
+  mac-arm-26-4:
+    needs: [mac-arm-15-3, mac-arm-26-3]
+    if: always() && (needs.mac-arm-15-3.result == 'failure' || needs.mac-arm-15-3.result == 'cancelled') && (needs.mac-arm-26-3.result == 'failure' || needs.mac-arm-26-3.result == 'cancelled')
+    uses: ./.github/workflows/mac.yml
+    with: { os: macos-26, arch: AppleSilicon }
     secrets: inherit
 
-  # main 에 올라온 버전(config.py APP_VERSION)의 Release 가 없으면 자동 생성. Windows 와 맥이 모두 통과해야 올라간다
+  # main 에 올라온 버전(config.py APP_VERSION)의 Release 가 없으면 자동 생성. Windows 와 인텔 맥이 모두 통과해야 올라간다
   release:
-    needs: [windows-exe, mac-intel, mac-intel-again, mac-arm-15, mac-arm-26, mac-arm-again]
+    needs: [windows-exe, mac-intel, mac-intel-again]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.windows-exe.result == 'success'
       && (needs.mac-intel.result == 'success' || needs.mac-intel-again.result == 'success')
-      && (needs.mac-arm-15.result == 'success' || needs.mac-arm-26.result == 'success' || needs.mac-arm-again.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,12 +193,34 @@ jobs:
           mkdir dist
           for d in got/*; do cp -n "$d"/* dist/ || true; done      # 같은 종류가 두 개면 하나만
           ls -l got/* dist
-          files="dist/DRIVEPULL_Setup.exe dist/DRIVEPULL.exe dist/DRIVEPULL_Mac_AppleSilicon.dmg dist/DRIVEPULL_Mac_Intel.dmg"
+          test -f dist/DRIVEPULL_Setup.exe && test -f dist/DRIVEPULL.exe && test -f dist/DRIVEPULL_Mac_Intel.dmg
           ver=$(python3 -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('drivepull/config.py', encoding='utf-8').read()).group(1))")
           if gh release view "v$ver" >/dev/null 2>&1; then
             echo "v$ver 이미 있음: 파일 교체"
-            gh release upload "v$ver" $files --clobber
+            gh release upload "v$ver" dist/* --clobber
           else
             git log -1 --format=%b | grep -vE "^(Co-Authored-By|Claude-Session):" > notes.md
-            gh release create "v$ver" $files --title "DRIVEPULL $ver" --notes-file notes.md --latest
+            gh release create "v$ver" dist/* --title "DRIVEPULL $ver" --notes-file notes.md --latest
           fi
+
+  # 애플 실리콘용은 만들어지는 대로 같은 Release 에 붙인다
+  release-arm:
+    needs: [release, mac-arm-15, mac-arm-26, mac-arm-15-2, mac-arm-26-2, mac-arm-15-3, mac-arm-26-3, mac-arm-15-4, mac-arm-26-4]
+    if: >-
+      always() && needs.release.result == 'success'
+      && (needs.mac-arm-15.result == 'success' || needs.mac-arm-26.result == 'success' || needs.mac-arm-15-2.result == 'success' || needs.mac-arm-26-2.result == 'success' || needs.mac-arm-15-3.result == 'success' || needs.mac-arm-26-3.result == 'success' || needs.mac-arm-15-4.result == 'success' || needs.mac-arm-26-4.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DRIVEPULL-mac-AppleSilicon-*
+          path: got
+      - name: Attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(python3 -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('drivepull/config.py', encoding='utf-8').read()).group(1))")
+          file=$(ls got/*/DRIVEPULL_Mac_AppleSilicon.dmg | head -1)
+          ls -l "$file"
+          gh release upload "v$ver" "$file" --clobber
