@@ -90,7 +90,8 @@ class GoogleAuth:
         self.email: str = ""
         self.name: str = ""
         self.expired = False        # 로그인이 만료돼서 다시 로그인이 필요함
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()       # 토큰을 새로 받는 동안 (구글 응답을 기다리므로 길 수 있음)
+        self._state = threading.Lock()      # 로그인 정보를 바꾸거나 저장하는 짧은 순간. 화면에서는 이것만 기다린다
 
     @property
     def logged_in(self) -> bool:
@@ -123,10 +124,9 @@ class GoogleAuth:
             return False
         self.email, self.name = data.get("email", ""), data.get("name", "")
         if data.get("legacy"):
-            with self._lock:
-                self._save()
+            self._save(self.creds)
         try:
-            self._ensure_valid()
+            self._ensure_valid(self.creds)
         except Exception as e:  # noqa: BLE001
             if _expired(e) or isinstance(e, LoginExpired):
                 log.warning("로그인 만료: %s", e)
@@ -155,15 +155,16 @@ class GoogleAuth:
         )
         if creds is None:
             raise RuntimeError("로그인 시간이 초과되었습니다")
-        with self._lock:
+        with self._state:
             self.creds = creds
             self.expired = False
-            self._save()
+        self._save(creds)
         self._fetch_profile()
         log.info("구글 로그인")
 
     def logout(self) -> None:
-        with self._lock:
+        # 토큰을 새로 받는 중이어도 기다리지 않는다 (_lock 을 쓰면 인터넷이 불안할 때 화면이 그동안 멈춤)
+        with self._state:
             token = getattr(self.creds, "token", None) if self.creds is not None else None
             if token:       # 구글 쪽 권한 취소는 뒤에서 (인터넷이 느리거나 없을 때 화면이 멈추지 않게)
                 def revoke():
@@ -187,9 +188,14 @@ class GoogleAuth:
             except OSError:
                 pass
 
-    def _save(self) -> None:
-        """암호화해서 저장하고, 예전 버전이 남긴 평문 파일은 지운다."""
-        data = {"creds": json.loads(self.creds.to_json()), "email": self.email, "name": self.name}
+    def _save(self, creds) -> None:
+        """암호화해서 저장하고, 예전 버전이 남긴 평문 파일은 지운다. 그 사이에 로그아웃했거나 다른 계정으로 바꿨으면 저장하지 않는다."""
+        with self._state:
+            if creds is not None and creds is self.creds:
+                self._write(creds)
+
+    def _write(self, creds) -> None:
+        data = {"creds": json.loads(creds.to_json()), "email": self.email, "name": self.name}
         tmp = TOKEN_PATH.with_suffix(".tmp")
         try:
             blob = protect(json.dumps(data).encode("utf-8"))
@@ -205,55 +211,60 @@ class GoogleAuth:
         except OSError:
             pass
 
-    def _ensure_valid(self) -> None:
-        if self.creds is None:
-            return
-        if not self.creds.valid:
-            self.creds.refresh(_request())
-            self._save()
+    def _ensure_valid(self, creds) -> None:
+        if creds is not None and not creds.valid:
+            creds.refresh(_request())
+            self._save(creds)
 
     def headers(self) -> dict:
         with self._lock:
-            if self.creds is None:
+            creds = self.creds
+            if creds is None:
                 return {}
             if self.expired:
                 raise LoginExpired()
             try:
-                self._ensure_valid()
+                self._ensure_valid(creds)
             except Exception as e:  # noqa: BLE001
-                if _expired(e):
-                    log.warning("로그인 만료: %s", e)
-                    self.expired = True
-                    raise LoginExpired() from e
+                self._check(e, creds)
                 raise
-            return {"Authorization": f"Bearer {self.creds.token}"}
+            return {"Authorization": f"Bearer {creds.token}"} if creds is self.creds else {}
+
+    def _check(self, e: BaseException, creds) -> None:
+        """로그인이 만료된 오류면 표시하고 LoginExpired. (그 사이 로그아웃했거나 다시 로그인했으면 표시하지 않음)"""
+        if _expired(e):
+            log.warning("로그인 만료: %s", e)
+            with self._state:
+                if creds is self.creds:
+                    self.expired = True
+            raise LoginExpired() from e
 
     def force_refresh(self) -> None:
         with self._lock:
-            if self.creds is None:
+            creds = self.creds
+            if creds is None:
                 return
             try:
-                self.creds.refresh(_request())
+                creds.refresh(_request())
             except Exception as e:  # noqa: BLE001
-                if _expired(e):
-                    log.warning("로그인 만료: %s", e)
-                    self.expired = True
-                    raise LoginExpired() from e
+                self._check(e, creds)
                 raise
-            self._save()
+            self._save(creds)
 
     def _fetch_profile(self) -> None:
+        creds = self.creds
         try:
             r = requests.get("https://www.googleapis.com/drive/v3/about",
                              params={"fields": "user(emailAddress,displayName)"},
                              headers=self.headers(), timeout=15)
             if r.ok:
                 u = r.json().get("user", {})
-                self.email = u.get("emailAddress", "")
-                self.name = u.get("displayName", "")
-                with self._lock:
-                    if self.creds is not None:
-                        self._save()      # 인터넷 없이 켜도 계정 이름이 보이게
+                with self._state:
+                    if creds is not self.creds:
+                        return            # 응답을 기다리는 동안 로그아웃하거나 다른 계정으로 바꿈
+                    self.email = u.get("emailAddress", "")
+                    self.name = u.get("displayName", "")
+                self._save(creds)         # 인터넷 없이 켜도 계정 이름이 보이게
         except (requests.RequestException, LoginExpired):
             pass
         except Exception as e:  # noqa: BLE001

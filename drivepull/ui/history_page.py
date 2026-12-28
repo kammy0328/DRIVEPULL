@@ -15,7 +15,7 @@ from . import style
 from .columns import Columns
 from .glass import EmptyState, Panel
 from .msgbox import QMessageBox
-from .widgets import NumDelegate, fmt_size, make_icon, natural_key, reveal, safe_lt
+from .widgets import NumDelegate, fmt_size, make_icon, natural_key, off_screen, reveal, safe_lt
 
 FID = Qt.UserRole + 1
 SORT = Qt.UserRole + 2
@@ -170,7 +170,9 @@ class HistoryPage(QWidget):
     def _open(self, q: QTreeWidgetItem):
         rec = self.h.get(q.data(0, FID)) or {}
         path = str(rec.get("path", ""))
-        got = reveal(path)
+        got = off_screen(reveal, path, slow=lambda: self.toast.emit("저장 위치의 응답을 기다리고 있어요"))
+        if got is None:
+            return
         if got == "folder":
             self.toast.emit("파일이 그 자리에 없어서 폴더만 열었어요 (옮겼거나 지웠을 수 있어요)", False)
         elif not got:

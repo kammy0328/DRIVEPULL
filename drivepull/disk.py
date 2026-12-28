@@ -102,21 +102,29 @@ def shortage(new_tasks: Iterable, pending_tasks: Iterable = (),
     started(작업): 받다 만 파일이 디스크에 있는지. 없는 게 확실하면 파일마다 물어보지 않는다 (NAS 에서 느림)."""
     need: dict[str, int] = {}
     where: dict[str, str] = {}
+    keys: dict[str, str] = {}
+
+    def key(path: str) -> str:
+        """같은 폴더는 한 번만 확인 (맥·리눅스는 확인할 때마다 디스크에 물어봐서, 파일이 많으면 NAS 에서 느림)."""
+        d = os.path.dirname(path)
+        if d not in keys:
+            keys[d] = drive_key(d)
+        return keys[d]
 
     def parts(t):
         """(경로, 필요한 공간). 임시 폴더를 거치는 작업은 임시 폴더에 받을 만큼, 저장 위치에 파일 전체만큼."""
         if getattr(t, "stage", ""):
-            return [(t.stage, need_bytes(t, started)), (t.dest, t.size or 0)]
+            return [(os.path.join(t.stage, "x"), need_bytes(t, started)), (t.dest, t.size or 0)]
         return [(t.dest, need_bytes(t, started))]
 
     for t in new_tasks:
         for path, n in parts(t):
-            k = drive_key(path)
+            k = key(path)
             need[k] = need.get(k, 0) + n
             where.setdefault(k, path)
     for t in pending_tasks:
         for path, n in parts(t):
-            k = drive_key(path)
+            k = key(path)
             if k in need:
                 need[k] += n
     out = []

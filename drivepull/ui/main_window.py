@@ -36,7 +36,7 @@ from .watch_page import WatchPage
 from .msgbox import QMessageBox
 from .widgets import (DOT_ROLE, PROGRESS_ROLE, STATUS_ROLE, Bar, ElideLabel, FadeIn, NavButton, NumDelegate,
                       ProgressDelegate, Spinner, StatusDelegate, fmt_ago, fmt_eta, fmt_size, fmt_speed, make_icon, natural_key,
-                      reveal, safe_lt)
+                      off_screen, reveal, safe_lt)
 
 ITEM_ROLE = Qt.UserRole + 1
 SORT_ROLE = Qt.UserRole + 30
@@ -129,6 +129,7 @@ class MainWindow(QMainWindow):
         self._hist_ver = -1
         self._quitting = False
         self._closed = False
+        self._starting = False
         self.root_item: DriveItem | None = None
         self._req = 0
         self._cancel: threading.Event | None = None
@@ -1508,28 +1509,42 @@ class MainWindow(QMainWindow):
         self.s.folder_underscore = on
         self.s.save()
 
+    def _off_screen(self, fn, *args):
+        return off_screen(fn, *args, slow=lambda: self._toast("저장 위치의 응답을 기다리고 있어요"))
+
     def _start_download(self):
-        if not self.root_item:
+        if not self.root_item or self._starting:
             return
         if not self._ensure_dest():
             return
         dest = self.save_dir
+        self._starting = True
         try:
-            os.makedirs(dest, exist_ok=True)
+            def look():
+                os.makedirs(dest, exist_ok=True)
+                tasks = self.svc.plan(picked, dest)
+                return tasks, self.svc.shortage(tasks)
+            picked = self._selected()
+            got = self._off_screen(look)
+            if got is None or self._closed:
+                return
+            tasks, short = got
+            if not self._confirm_space(short):
+                return
+            n = self._off_screen(self.svc.start, tasks)
+            if n is None or self._closed:
+                return
         except OSError as e:
             self._toast(f"저장 위치를 만들 수 없어요: {e}", error=True)
             return
-        tasks = self.svc.plan(self._selected(), dest)
-        if not self._confirm_space(tasks):
-            return
-        n = self.svc.start(tasks)
+        finally:
+            self._starting = False
         self._switch_page(1)
         self._refresh_downloads()
         self._toast(f"{n:,}개 파일을 다운로드 목록에 추가했어요" if n else "이미 다운로드 목록에 있는 파일이에요")
 
-    def _confirm_space(self, tasks) -> bool:
+    def _confirm_space(self, short) -> bool:
         """받기 전에 디스크 공간 확인. 모자라면 얼마가 모자란지 알려주고 물어본다."""
-        short = self.svc.shortage(tasks)
         if not short:
             return True
         lines = [f"{where}  필요 {fmt_size(need)} / 남음 {fmt_size(free)} ({fmt_size(need - free)} 부족)"
@@ -2057,7 +2072,7 @@ class MainWindow(QMainWindow):
         if not t:
             return
         # zip 을 풀고 지웠으면 풀린 폴더를 보여줌
-        if not reveal(t.unzipped if t.zip_removed and t.unzipped else t.dest):
+        if not self._off_screen(reveal, t.unzipped if t.zip_removed and t.unzipped else t.dest) and not self._closed:
             self._toast("저장 폴더를 찾을 수 없어요", error=True)
 
     # ================================================================ 종료

@@ -5,10 +5,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from functools import lru_cache, wraps
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import (QEasingCurve, QEventLoop, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation,
+                            Signal)
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QStyledItemDelegate, QWidget, QStyle
 
@@ -52,6 +54,37 @@ def fmt_ago(ts: float) -> str:
     if s < 7 * 86400:
         return f"{s // 86400}일 전"
     return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+class _Done(QObject):
+    fired = Signal()
+
+
+def off_screen(fn, *args, slow=None):
+    """저장 위치에 물어보는 일을 뒤에서 한다. NAS 가 꺼져 있으면 수십 초씩 걸리는데 그동안 화면이 멈추지 않게.
+    fn 의 결과를 돌려주고, 기다리는 중에 앱이 끝나면 None. fn 에서 난 오류는 그대로 올린다. 오래 걸리면 slow() 를 부른다."""
+    got, done, loop = {}, _Done(), QEventLoop()
+
+    def run():
+        try:
+            got["v"] = fn(*args)
+        except Exception as e:  # noqa: BLE001
+            got["e"] = e
+        done.fired.emit()
+    done.fired.connect(loop.quit)
+    th = threading.Thread(target=run, daemon=True, name="disk")
+    th.start()
+    th.join(0.2)                    # 보통은 바로 끝남
+    if th.is_alive():
+        late = QTimer(singleShot=True, interval=800)
+        if slow is not None:
+            late.timeout.connect(slow)
+        late.start()
+        loop.exec()
+        late.stop()
+    if "e" in got:
+        raise got["e"]
+    return got.get("v")
 
 
 def reveal(path: str) -> str:

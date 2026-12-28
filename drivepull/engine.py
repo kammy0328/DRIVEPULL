@@ -1625,6 +1625,9 @@ class DownloadManager:
         self._running: dict[str, tuple[threading.Thread, threading.Event, list]] = {}
         self._space: dict[str, tuple[int, bool]] = {}      # 공간을 확인한 순서와, 자리를 받았는지
         self._space_turn = 0
+        self._wiping: dict[str, int] = {}       # 임시 파일을 지우는 중인 저장 경로. 다 지울 때까지 같은 자리에 새로 받지 않는다
+        self._wipers: list[threading.Thread] = []
+        self._wipe_lock = threading.Lock()
         self._want: dict[str, str] = {}
         self.learned: int | None = None   # 자동 조절로 찾은 연결 수 (다음 파일 시작값)
         self.hold = False                 # True 인 동안은 새로 시작하지 않음 (앱 시작 직후 로그인 확인 전)
@@ -1681,7 +1684,7 @@ class DownloadManager:
                         n += 1
                         continue
                     # 그 사이 드라이브에서 내용이 바뀐 파일: 받던 건 버리고 새로 받음
-                    self._delete_partial(other)
+                    self._wipe([other])
                     self.tasks.remove(other)
                     self._dropped(other)
                     del taken[key]
@@ -1783,14 +1786,15 @@ class DownloadManager:
                     self._running[uid][1].set()
                 elif uid in found:
                     gone.append(found.pop(uid))
-            if delete_partial:
-                self._delete_partials([t for t in gone if t.status not in ("done", "skipped")])
+            left = [t for t in gone if t.status not in ("done", "skipped")] if delete_partial else []
+            wiper = self._wipe(left, wait=0)
             if gone:
                 ids = {t.uid for t in gone}
                 self.tasks = [t for t in self.tasks if t.uid not in ids]
             for t in gone:
                 self._dropped(t)
             self._dirty = True
+        self._wait_wipe(wiper)
 
     def cancel(self, uids) -> None:
         """받기를 멈추고 임시 파일을 지운다. 목록에는 '취소됨'으로 남아서 다시 받을 수 있다."""
@@ -1807,13 +1811,51 @@ class DownloadManager:
                     self._running[uid][1].set()
                 else:
                     stopped.append(t)
-            self._delete_partials(stopped)
+            wiper = self._wipe(stopped, wait=0)
             for t in stopped:
                 self._dropped(t)
                 t.status = "canceled"
                 t.done_bytes = 0
                 t.retry_at = 0.0
             self._dirty = True
+        self._wait_wipe(wiper)
+
+    def _wipe(self, tasks, wait: float = 0.5) -> Optional[threading.Thread]:
+        """작업들의 임시 파일을 뒤에서 지운다. NAS 가 꺼져 있으면 파일마다 수십 초씩 걸려서, 누른 화면에서 기다리면 멈춰 버린다."""
+        import copy
+        jobs = [copy.copy(t) for t in tasks]        # 지우는 동안 작업의 저장 경로가 바뀌어도 지금 것을 지움
+        if not jobs:
+            return None
+        keys = [name_key(t.dest) for t in jobs]
+        with self._wipe_lock:
+            for k in keys:
+                self._wiping[k] = self._wiping.get(k, 0) + 1
+
+        def run() -> None:
+            try:
+                self._delete_partials(jobs)
+            except Exception as e:  # noqa: BLE001
+                log.warning("임시 파일을 지우지 못함: %s", e)
+            finally:
+                with self._wipe_lock:
+                    for k in keys:
+                        if self._wiping[k] <= 1:
+                            del self._wiping[k]
+                        else:
+                            self._wiping[k] -= 1
+                self._wake.set()
+        th = threading.Thread(target=run, daemon=True, name="wipe")
+        with self._wipe_lock:
+            self._wipers = [x for x in self._wipers if x.is_alive()] + [th]
+            th.start()
+        self._wait_wipe(th, wait)
+        return th
+
+    @staticmethod
+    def _wait_wipe(th: Optional[threading.Thread], sec: float = 0.5) -> None:
+        """보통은 바로 끝난다. 오래 걸리면(NAS 가 꺼짐) 기다리지 않는다."""
+        if th is not None and sec > 0:
+            th.join(sec)
 
     def partial_tasks(self) -> list[Task]:
         """임시 파일(.drivepull)이 남아 있는 미완료 작업."""
@@ -1825,12 +1867,13 @@ class DownloadManager:
         """미완료 작업의 임시 파일을 지우고 목록에서 뺀다 (종료 시 정리). 지운 개수."""
         with self.lock:
             todo = [t for t in self.tasks if t.status in UNFINISHED and t.uid not in self._running]
-            self._delete_partials(todo)
+            wiper = self._wipe(todo, wait=0)
             ids = {t.uid for t in todo}
             self.tasks = [t for t in self.tasks if t.uid not in ids]
             for t in todo:
                 self._dropped(t)
             self._dirty = True
+        self._wait_wipe(wiper, 15.0 if self._closing else 0.5)     # 앱이 꺼지는 중이면 다 지울 때까지 (NAS 가 꺼져 있으면 그만둠)
         self.save_queue()
         return len(todo)
 
@@ -2035,7 +2078,8 @@ class DownloadManager:
                     t.retry_at = 0.0
                     self._dirty = True
             for t in self.tasks if self._urgent and go else ():
-                if t.uid in self._urgent and t.status == "queued" and t.uid not in self._running:
+                if t.uid in self._urgent and t.status == "queued" and t.uid not in self._running \
+                        and not self._being_wiped(t):
                     self._start(t, self._is_small(t))
             if self._urgent:
                 self._urgent &= {t.uid for t in self.tasks if t.status == "queued"}
@@ -2073,6 +2117,9 @@ class DownloadManager:
             self._last_save = now
             self.save_queue()
 
+    def _being_wiped(self, t: Task) -> bool:
+        return bool(self._wiping) and name_key(t.dest) in self._wiping
+
     def _is_small(self, t: Task) -> bool:
         return bool(getattr(self.settings, "small_parallel", True)) and t.size is not None \
             and t.size <= SMALL_FILE and not t.source.get("export")
@@ -2107,7 +2154,7 @@ class DownloadManager:
         if big >= limit and small >= cap:
             return
         for t in self.tasks:
-            if t.status != "queued" or t.uid in self._running:
+            if t.status != "queued" or t.uid in self._running or self._being_wiped(t):
                 continue
             if self._is_small(t):
                 if small < cap:
@@ -2255,11 +2302,11 @@ class DownloadManager:
                 t.disk_wait = 0.0
                 if want == "remove":
                     if not result:
-                        self._delete_partial(t)
+                        self._wipe([t])
                     if t in self.tasks:
                         self.tasks.remove(t)
                 elif want == "cancel" and not result:
-                    self._delete_partial(t)
+                    self._wipe([t])
                     t.status = "canceled"
                     t.done_bytes = 0
                     t.error = ""
@@ -2449,6 +2496,8 @@ class DownloadManager:
         end = time.monotonic() + timeout
         for _, (th, _, _) in running:
             th.join(max(0.1, end - time.monotonic()))
+        for th in list(self._wipers):
+            th.join(max(0.0, end - time.monotonic()))
         self._quit.set()
         self._wake.set()
         self.sessions.close()

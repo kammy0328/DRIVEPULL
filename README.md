@@ -1,6 +1,6 @@
 # DRIVEPULL
 
-구글 드라이브 링크를 붙여넣으면 안에 든 파일 목록을 불러와서, 고른 파일만 원하는 경로에 빠르게 받는 Windows 앱.
+구글 드라이브 링크를 붙여넣으면 안에 든 파일 목록을 불러와서, 고른 파일만 원하는 경로에 빠르게 받는 Windows·맥 앱.
 
 ## 기능
 
@@ -70,7 +70,22 @@
 
 코드 서명이 없어서 처음 실행할 때 "Windows의 PC 보호" 창이 뜰 수 있음 (추가 정보 → 실행).
 
-`drivepull/config.py` 의 `APP_VERSION` 을 올려서 main 에 푸시하면 빌드·설치 검사 후 해당 버전 Release 가 자동 생성됨.
+### 맥 (macOS 13 이상)
+
+- **Apple Silicon (M1 이후)**: https://github.com/kammy0328/DRIVEPULL/releases/latest/download/DRIVEPULL_Mac_AppleSilicon.dmg
+- **Intel**: https://github.com/kammy0328/DRIVEPULL/releases/latest/download/DRIVEPULL_Mac_Intel.dmg
+
+dmg 를 열고 Drivepull 을 응용 프로그램 폴더로 끌어다 놓음. Apple 개발자 인증(연 99달러)이 없는 앱이라 처음 한 번은 막힘:
+한 번 열어 본 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 맨 아래 "그래도 열기"**. 앱 안에서 업데이트할 때는 다시 묻지 않음.
+
+기능은 Windows 와 같고, 맥에서 다른 점:
+
+- 단축키는 Ctrl 대신 ⌘ (⌘V, ⌘L, ⌘F, ⌘, 설정, ⌘W 닫기). 썸네일 보기에서 ⌘[ ⌘] 이전·다음, ⌘↑ 상위 폴더
+- 진행률은 독 아이콘에 숫자로, 링크 감시 중에 창을 닫으면 메뉴 막대에서 계속 (독 아이콘을 누르면 다시 열림)
+- 외장 디스크나 NAS 가 빠지면(`/Volumes/이름` 이 사라짐) "저장 위치 끊김"으로 기다렸다가 다시 연결되면 이어받음
+- 설정·대기열·로그는 `~/Library/Application Support/DRIVEPULL/`. 로그인 정보는 이 계정만 읽을 수 있는 파일로 저장
+
+`drivepull/config.py` 의 `APP_VERSION` 을 올려서 main 에 푸시하면 빌드·설치 검사 후 해당 버전 Release 가 자동 생성됨 (Windows 와 맥 두 종류가 모두 통과해야 올라감).
 
 설정·대기열·로그(`drivepull.log`)는 `%APPDATA%\DRIVEPULL\` 에 저장됨. 로그인 정보(`token.bin`)는 Windows 계정으로만 풀리게 암호화(DPAPI)해서 저장하고, 0.11 까지의 평문 `token.json` 은 처음 실행할 때 암호화한 뒤 지움.
 
