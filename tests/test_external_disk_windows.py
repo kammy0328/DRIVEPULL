@@ -59,7 +59,9 @@ def test_unplugged_while_downloading(disk, server, monkeypatch):  # noqa: F811
     t = Task(name="a.mov", dest=disk.root + "촬영\\a.mov", source={"id": "a"}, size=SIZE, md5=MD5)
     m.add([t])
     assert wait(lambda: t.done_bytes > 3 << 20, 60), (t.status, t.error)
+    Handler.delay = 3
     disk.unplug()
+    Handler.delay = 0.25
     assert wait(lambda: t.status == "offline", 60), (t.status, t.error)
     print("after unplug:", ascii(t.error))
     disk.plug()

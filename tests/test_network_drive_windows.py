@@ -129,7 +129,9 @@ def test_share_disappears_mid_download_then_comes_back(share, tmp_path, monkeypa
             except (OSError, ValueError):
                 return 0
         assert wait(lambda: recorded() > 4 << 20, 60), (t.status, t.error)
+        Handler.delay = 3                                          # 파워셸이 늦게 뜨는 동안 다 받지 않게
         r = ps("Remove-SmbShare -Name dptest -Force")              # NAS 가 꺼진 상황
+        Handler.delay = 0.12
         gone = True
         assert r.returncode == 0, r.stderr
         assert wait(lambda: t.status == "offline", 120), (t.status, t.error)
