@@ -237,7 +237,9 @@ def test_real_drive_unplugged_while_downloading(disk, server, monkeypatch):  # n
     t = Task(name="a.mov", dest=disk.path + "/촬영/a.mov", source={"id": "a"}, size=SIZE, md5=MD5)
     m.add([t])
     assert wait(lambda: t.done_bytes > 3 << 20, 60), (t.status, t.error)
+    Handler.delay = 3                # macOS 26 은 떼는 데 10초 넘게 걸릴 때가 있음: 그동안은 거의 멈춰 둠
     disk.unplug()
+    Handler.delay = 0.25
     assert D.volume_missing(t.dest)
     assert wait(lambda: t.status == "offline", 40), (t.status, t.error)
     time.sleep(1.5)

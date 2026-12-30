@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import errno
+import heapq
 import hashlib
 import json
 import os
@@ -597,6 +598,41 @@ STATUS_LABEL = {
 UNFINISHED = ("queued", "starting", "downloading", "paused", "verifying", "moving", "error", "waiting", "offline")
 AFTER = ("verifying", "moving", "unzipping")   # 다 받은 뒤의 마무리: 다운로드 칸을 차지하지 않음
 PARKED = ("waiting", "offline")      # 정해진 시각에 자동으로 다시 시도하는 상태
+
+
+def left_bytes(t: "Task") -> int:
+    """이 파일에 남은 양. 임시 폴더에서 옮기거나 압축을 푸는 중이면 그 작업의 남은 양."""
+    if not t.size:
+        return 0
+    return max(0, t.size - (t.verify_bytes if t.status in ("moving", "unzipping") else t.done_bytes))
+
+
+def eta(t: "Task") -> Optional[float]:
+    """이 파일의 남은 시간(초). 모르면 None."""
+    if t.status not in ("downloading", "starting", *AFTER) or not t.size or t.speed <= 1 or t.pace <= 1:
+        return None
+    return left_bytes(t) / t.pace
+
+
+def total_eta(tasks: list["Task"]) -> Optional[float]:
+    """전부 끝날 때까지 남은 시간(초). 지금 받는 파일은 각자의 남은 시간대로 끝나고, 끝난 자리에 다음 파일이 들어온다고 본다.
+    (남은 용량 합계 ÷ 속도 합계로 하면, 작은 파일이 먼저 끝난 뒤에도 그 속도까지 큰 파일에 쓰는 셈이라
+    전체가 파일 하나보다 먼저 끝나는 것으로 나온다)"""
+    live = [t for t in tasks if t.status in ("downloading", "starting", *AFTER)]
+    known = [t.pace for t in live if eta(t) is not None]
+    if not known:
+        return None
+    usual = sum(known) / len(known)
+    ends = [e if (e := eta(t)) is not None else left_bytes(t) / usual for t in live]
+    rest = [left_bytes(t) / usual for t in tasks if t.status in ("queued", *PARKED)]
+    if len(rest) > 2000:          # 아주 많으면 자리마다 고르게 나뉜다고 봐도 차이가 없음
+        return max(max(ends), (sum(ends) + sum(rest)) / len(ends))
+    heapq.heapify(ends)
+    for sec in rest:
+        heapq.heapreplace(ends, ends[0] + sec)
+    return max(ends)
+
+
 STATUSES = {*UNFINISHED, *AFTER, "done", "skipped", "canceled"}
 LIMIT_WAITS = (10, 30, 60, 120)   # 구글 제한 시 재시도 대기(분)
 
@@ -625,6 +661,9 @@ class Task:
     unzip_todo: bool = False  # 압축을 푸는 중에 앱이 꺼짐: 다음에 켜면 이어서 풂
     # 런타임 전용
     speed: float = 0.0
+    pace: float = 0.0         # 남은 시간 계산용 속도: 최근 10초쯤의 평균 (순간 속도로 나누면 숫자가 계속 출렁임)
+    pace_n: int = 0
+    pace_moving: bool = False
     connections: int = 0
     verify_bytes: int = 0
     was_active: bool = False  # 지난번 앱이 꺼질 때 받는 중이었음 (다시 켜면 이어받기)
@@ -2152,6 +2191,11 @@ class DownloadManager:
                         log.warning("저장 위치가 %.0f초째 응답하지 않음: %s", STUCK, t.dest)
                     t.disk_stuck = stuck
                     t.speed = inst if t.speed == 0 else t.speed * 0.6 + inst * 0.4
+                    if t.pace_moving != (t.status == "moving"):      # 받는 속도와 옮기는 속도는 많이 다름: 새로 잰다
+                        t.pace_moving, t.pace_n = not t.pace_moving, 0
+                    if t.pace_n or inst > 0:
+                        t.pace_n += 1
+                        t.pace += (inst - t.pace) * max(0.06, 1 / t.pace_n)
                     t.done_bytes = dl.done_bytes()
                     t.connections = dl.active_workers - dl._retiring
                 self._last_stat = now
@@ -2339,7 +2383,8 @@ class DownloadManager:
                 self._running.pop(t.uid, None)
                 self._space.pop(t.uid, None)
                 self._small.discard(t.uid)
-                t.speed = 0.0
+                t.speed = t.pace = 0.0
+                t.pace_n = 0
                 t.connections = 0
                 t.disk_wait = 0.0
                 t.disk_stuck = False
@@ -2514,7 +2559,8 @@ class DownloadManager:
             with self.lock:
                 want = self._want.pop(t.uid, None)
                 self._running.pop(t.uid, None)
-                t.speed = 0.0
+                t.speed = t.pace = 0.0
+                t.pace_n = 0
                 t.status = "done"
                 if want == "remove" and t in self.tasks:
                     self.tasks.remove(t)
