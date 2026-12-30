@@ -11,7 +11,7 @@ from pathlib import Path
 from .store import save_json
 
 APP_NAME = "DRIVEPULL"
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.18.1"
 MAC = sys.platform == "darwin"
 MY_PC = "내 맥" if MAC else "내 PC"
 

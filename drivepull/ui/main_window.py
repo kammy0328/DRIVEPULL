@@ -16,7 +16,7 @@ from ..config import APP_VERSION, MAC, MY_PC, Settings
 from ..disk import is_network_path
 from ..drive import DriveItem, list_link, needs_details, parse_links, probe_details
 from ..power import keep_awake
-from ..engine import AFTER, PARKED, STATUS_LABEL, UNFINISHED
+from ..engine import AFTER, PARKED, STATUS_LABEL, UNFINISHED, eta, left_bytes, total_eta
 from ..log import log
 from ..service import Service
 from ..updater import Updater, parse_version
@@ -1742,11 +1742,9 @@ class MainWindow(QMainWindow):
             q.setText(1, fmt_size(t.size))
             running = t.status in RUNNING
             q.setText(3, fmt_speed(t.speed) if running else "")
-            left_bytes = (t.size - (t.verify_bytes if t.status in ("moving", "unzipping") else t.done_bytes)) \
-                if t.size else 0
-            eta = (left_bytes / t.speed) if (running and t.size and t.speed > 1) else None
-            q.setText(4, fmt_eta(eta))
-            q.setData(4, SORT_ROLE, int(eta) if eta else 10 ** 9)
+            sec = eta(t)
+            q.setText(4, fmt_eta(sec))
+            q.setData(4, SORT_ROLE, int(sec) if sec else 10 ** 9)
             label = STATUS_LABEL.get(t.status, t.status)
             slow_disk = t.status == "downloading" and t.disk_wait >= SLOW_DISK
             if t.disk_stuck and t.status == "downloading":
@@ -1821,10 +1819,9 @@ class MainWindow(QMainWindow):
         parts = []
         open_ = [t for t in tasks if t.status in OPEN]
         if len(open_) > 1 and all(t.size for t in open_):
-            left = sum(max(0, t.size - t.done_bytes) for t in open_)
-            parts.append(f"남은 용량 {fmt_size(left)}")
-            if spd > 1:
-                parts.append(f"약 {fmt_eta(left / spd)}")
+            parts.append(f"남은 용량 {fmt_size(sum(left_bytes(t) for t in open_))}")
+            if sec := fmt_eta(total_eta(open_)):
+                parts.append(f"약 {sec} 남음")
         if spd > 1:
             parts.append(f"전체 {fmt_speed(spd)}")
         slowed, rest, at_once = self.svc.manager.pace()

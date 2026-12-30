@@ -315,7 +315,7 @@ def test_slow_storage_and_moving_are_shown(win, monkeypatch):
     from drivepull.ui.widgets import PROGRESS_ROLE
     monkeypatch.setattr(M, "is_network_path", lambda p: True)
     a = _task("a", "downloading", done_bytes=50, disk_wait=0.8, connections=8)
-    b = _task("b", "moving", done_bytes=100, verify_bytes=40, stage="x", speed=10.0)
+    b = _task("b", "moving", done_bytes=100, verify_bytes=40, stage="x", speed=10.0, pace=10.0)
     win.svc.manager.tasks.extend([a, b])
     win._refresh_downloads()
     assert _status(win, a) == "다운로드 중 · 저장 위치가 느림" and "먼저 받고" in win._dl_rows[a.uid].toolTip(5)
